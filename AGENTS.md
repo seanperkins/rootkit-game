@@ -1,4 +1,4 @@
-# CLAUDE.md
+# AGENTS.md
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
@@ -45,6 +45,16 @@ counters, stalled % and the live tick rate — the number that reports "the game
 runs at half speed". `-- --netlog` (after the binary/`--`) writes `net …`
 lines — stall start/end, beats, desyncs, snapshots, and peer/park/return/
 reconnect events — to the Godot log instead of only on screen.
+
+## Subagent scratch files
+
+The parent allocates a unique temporary directory outside the repository and
+passes its exact path in the subagent brief. Subagents put disposable probes and
+scratch files there, not in the project tree, and report their paths at handoff.
+The parent collects the results and removes its temporary directory after the
+subagent has stopped, including on failure. If cleanup is blocked, report the
+remaining paths to the parent; do not retry deletion through other tools or
+truncate files as a substitute. Keep existing delete permissions unchanged.
 
 ## Architecture
 
