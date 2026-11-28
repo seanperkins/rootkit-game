@@ -19,7 +19,6 @@ signal update_failed(reason: String)
 
 const FEED_URL := "https://github.com/seanperkins/rootkit-game/releases/latest/download/latest.json"
 const STATE_FILE := "user://update_state.json"
-const MARKER_STATE := "rootkit-update-state"
 
 var available: Dictionary = {}
 var busy := false

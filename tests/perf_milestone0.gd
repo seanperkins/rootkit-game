@@ -309,11 +309,22 @@ var _cap_ticks := 0.0
 ## encounter and its travel, plus a differently paced XP trajectory. This is
 ## a changed campaign workload, not an isolated optimisation speedup. Retain
 ## the 11 ms timing budget, tolerance bands and completed-transfer requirement.
+## Re-pinned 2026-11-28 after wiring ORBIT `r.radius` (which was hardcoded to
+## 92.0 instead of reading the compiled radius: 180.0 px on all four fixture
+## slots' rank-5 `mirror()` rows), fixing `_steps78_drain` `ON_HIT` cascade
+## suppression, and wiring `slow_*` / `botnet_*`. Before the wiring fix (with
+## the Batch 3 CPU/grid/flow/DetMath/miniboss optimisations alone), the gate
+## passed the unchanged 156.4/0.99/0.248 pin at 7.029 ms p95 (down from 9.149 ms).
+## With `mirror()` now sweeping its compiled 180 px ring, hits/tick surge +78%
+## (0.99 -> 1.76) while the stronger orbiters thin live enemies by 6.5%
+## (156.4 -> 146.2) and kills/tick settle at 0.234 across the 30000-tick span
+## (subnet 2 at 96.9s, normalised p95 6.051 ms). Keep the 11 ms budget, bands,
+## and completed-transfer check unchanged.
 const BASELINE_OUTCOME := "timeout"
 const BASELINE_END_TICK := 30000
-const BASELINE_MEAN_ENEMIES := 156.4
-const BASELINE_MEAN_HITS := 0.99
-const BASELINE_KILLS_PER_TICK := 0.248
+const BASELINE_MEAN_ENEMIES := 146.2
+const BASELINE_MEAN_HITS := 1.76
+const BASELINE_KILLS_PER_TICK := 0.234
 
 
 func _initialize() -> void:

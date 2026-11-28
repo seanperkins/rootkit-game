@@ -303,7 +303,7 @@ const LIBM_EXEMPT_FUNCS := [
 	"_build_environment", "_build_renderers", "_prime_constant_instances",
 	"_present", "_age_fx", "to_iso", "from_iso", "_visible_world_rect",
 	"_void_runs", "_route_points", "_ground_quad", "_depth_sort", "_process",
-	"_refresh_view", "_player_draw_list",
+	"_refresh_view", "player_draw_list",
 ]
 
 ## Bare calls. Matched only when NOT preceded by `.` or an identifier character,

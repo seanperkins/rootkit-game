@@ -78,8 +78,7 @@ func _ready() -> void:
 		p.bus = BUS
 		add_child(p)
 		_players.append(p)
-	AudioServer.set_bus_volume_db(idx,
-		linear_to_db(maxf(SaveGame.prefs().get("volume_sfx", 0.8), 0.0001)))
+	apply_volume(float(SaveGame.prefs().get("volume_sfx", 0.8)))
 
 func _process(_dt: float) -> void:
 	if feel == null:

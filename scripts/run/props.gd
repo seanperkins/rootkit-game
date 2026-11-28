@@ -24,11 +24,6 @@ const POST_HEIGHT := 78.0
 ## the faces would take the objects out of the world's visual language.
 const FACE_ALPHA := 0.6
 
-const WALL_TOP := Color(0.10, 0.26, 0.21, FACE_ALPHA)
-const WALL_NEAR := Color(0.055, 0.16, 0.13, FACE_ALPHA)
-const WALL_SIDE := Color(0.03, 0.10, 0.085, FACE_ALPHA)
-const WALL_EDGE := Color(0.40, 0.95, 0.70)
-
 const RAIL_TOP := Color(0.08, 0.20, 0.17, FACE_ALPHA)
 const RAIL_NEAR := Color(0.045, 0.13, 0.11, FACE_ALPHA)
 const RAIL_SIDE := Color(0.025, 0.08, 0.07, FACE_ALPHA)

@@ -47,6 +47,8 @@ var _have: PackedInt32Array
 ## Per-tick checksum reports: tick -> {mask, hashes}. Reports are sparse (one per
 ## CHECKSUM_INTERVAL) so a dictionary is cheap; recovery prunes old ticks.
 var _checksums: Dictionary = {}
+## Lowest tick currently in `_checksums` with disagreeing hashes, or -1.
+var _first_desync_tick := -1
 
 func _init(players: int = 1, delay_value: int = 0) -> void:
 	_players = clampi(players, 1, SessionRules.MAX_PLAYERS)
@@ -261,12 +263,32 @@ func submit_checksum(slot: int, tick: int, hash_value: int) -> bool:
 		return false
 	rec["hashes"][slot] = hash_value
 	rec["mask"] = int(rec["mask"]) | bit
+	var mask := int(rec["mask"])
+	var hashes: PackedInt64Array = rec["hashes"]
+	for other in SessionRules.MAX_PLAYERS:
+		if other != slot and (mask & (1 << other)) != 0 and hashes[other] != hash_value:
+			if _first_desync_tick < 0 or tick < _first_desync_tick:
+				_first_desync_tick = tick
+			break
 	return true
 
 ## The first tick (ascending) at which two reporting slots disagree, or -1. Only
 ## slots that actually reported are compared; a tick with one report cannot
 ## disagree yet.
 func desync_at() -> int:
+	return _first_desync_tick
+
+## Drop checksum reports for ticks at or before `tick`. Recovery calls this after
+## a boundary so the report window does not grow without bound.
+func prune_checksums(tick: int) -> void:
+	for t in _checksums.keys():
+		if t <= tick:
+			_checksums.erase(t)
+	if _first_desync_tick >= 0 and _first_desync_tick <= tick:
+		_recompute_first_desync()
+
+func _recompute_first_desync() -> void:
+	_first_desync_tick = -1
 	var ticks := _checksums.keys()
 	ticks.sort()
 	for t in ticks:
@@ -282,15 +304,8 @@ func desync_at() -> int:
 				ref = hashes[slot]
 				have_ref = true
 			elif hashes[slot] != ref:
-				return t
-	return -1
-
-## Drop checksum reports for ticks at or before `tick`. Recovery calls this after
-## a boundary so the report window does not grow without bound.
-func prune_checksums(tick: int) -> void:
-	for t in _checksums.keys():
-		if t <= tick:
-			_checksums.erase(t)
+				_first_desync_tick = int(t)
+				return
 
 # ------------------------------------------------- recovery ring window ---
 

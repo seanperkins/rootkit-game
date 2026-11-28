@@ -142,7 +142,7 @@ static func all() -> Array:
 		# --- PAYLOAD, added with the module set -----------------------------
 		Module.make(&"bitmask", "bitmask", S.PAYLOAD, {&"pierce": 1.0}),
 		Module.make(&"race_condition", "race_condition", S.PAYLOAD,
-			{&"shield": 10.0, &"shield_rearm": 2.0}),
+			{&"shield": 10.0, &"shield_rearm": 0.9}),
 		Module.make(&"heap_spray", "heap_spray", S.PAYLOAD,
 			{&"chain_count": 1.0, &"radius": 30.0}),
 		Module.make(&"tarpit", "tarpit", S.PAYLOAD,

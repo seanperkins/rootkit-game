@@ -82,6 +82,7 @@ const MULT_KEYS := {
 ## Playtest: three rows each needing one of three distinct starting triggers
 ## before firing at all made every new vector dead weight until the right card
 ## showed up.
+const MAX_BURST := 12
 const BARE_CADENCE := 1.50
 
 static func build(ex: Exploit, mult: Dictionary = {}) -> ResolvedExploit:
@@ -158,7 +159,7 @@ static func build(ex: Exploit, mult: Dictionary = {}) -> ResolvedExploit:
 	r.chain_count = floori(r.chain_count)
 	r.botnet_cap = floori(r.botnet_cap)
 	r.orbit_count = floori(r.orbit_count)
-	r.burst = floori(r.burst)
+	r.burst = mini(floori(r.burst), MAX_BURST)
 	r.split_count = floori(r.split_count)
 	r.execute_below = clampf(r.execute_below, 0.0, MAX_EXECUTE)
 	r.homing = minf(r.homing, MAX_HOMING)

@@ -45,7 +45,7 @@ func _draw() -> void:
 			continue
 		var index: int = entry[0]
 		var kind: int = entry[2]
-		var v := _panel_visual(rect, kind)
+		var v := _panel_visual(rect, kind, index)
 		var hue: Color = HUES[kind - 1]
 		var charge := _charge(index, kind)
 		draw_multiline(v.outline, Color(hue, 0.24 + 0.26 * charge), 1.25)
@@ -60,8 +60,8 @@ func _draw() -> void:
 			var activity := 0.65 + 0.15 * sin(time * 1.4 + float(index % 19))
 			draw_multiline(v.indicator, Color(hue, activity), 2.0)
 
-func _panel_visual(rect: Rect2, kind: int) -> PanelVisual:
-	var key := [rect, kind]
+func _panel_visual(rect: Rect2, kind: int, index: int = -1) -> PanelVisual:
+	var key: Variant = index if index >= 0 else [rect, kind]
 	if _cache.has(key):
 		return _cache[key]
 	var v := PanelVisual.new()

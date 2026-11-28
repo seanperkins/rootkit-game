@@ -145,7 +145,7 @@ static func _read(p: String) -> Dictionary:
 	# live save away under a nonsense suffix.
 	var ver := int(_num(parsed.get("version", 0), 0.0))
 	if ver > VERSION:
-		DirAccess.rename_absolute(p, "user://save.json.v%d" % ver)
+		DirAccess.rename_absolute(p, p + ".v%d" % ver)
 		return {}
 	return parsed
 
@@ -198,6 +198,8 @@ static func _sanitise(d: Dictionary) -> Dictionary:
 		var known := ModuleTable.by_id()
 		var keep := []
 		for id in u:
+			if typeof(id) != TYPE_STRING:
+				continue
 			if known.has(StringName(id)):
 				keep.append(String(id))
 		out["unlocked"] = keep

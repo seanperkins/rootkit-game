@@ -105,31 +105,42 @@ func _hz(degree: int, octave: int) -> float:
 		+ 12.0 * float(octave + degree / SCALE.size())
 	return ROOT_HZ * pow(2.0, semis / 12.0)
 
+static var _streams_cache: Dictionary = {}
+
 func _ready() -> void:
 	_rng.randomize()
 	ensure_bus()
-	for d in SCALE.size():
-		# Bass: long, soft, low. The floor the rest sits on.
-		_bass.append(Synth.build({"wave": Synth.Wave.SAW,
-			"f0": _hz(d, 0), "f1": _hz(d, 0) * 0.995, "dur": 1.1,
-			"attack": 0.06, "decay": 0.25, "sustain": 0.55, "release": 0.5,
-			"gain": 0.30}))
-		# Arp: short plucks two octaves up.
-		_arp.append(Synth.build({"wave": Synth.Wave.SQUARE,
-			"f0": _hz(d, 2), "f1": _hz(d, 2), "dur": 0.16,
-			"attack": 0.004, "decay": 0.05, "sustain": 0.35, "release": 0.09,
-			"gain": 0.13}))
-	# The pedal is deliberately OUTSIDE the scale — a tritone against the root.
-	# It is the sound of something being in the arena that should not be.
-	for k in 2:
-		_pedal.append(Synth.build({"wave": Synth.Wave.SAW,
-			"f0": ROOT_HZ * pow(2.0, (6.0 + 12.0 * float(k)) / 12.0),
-			"f1": ROOT_HZ * pow(2.0, (6.0 + 12.0 * float(k)) / 12.0) * 1.01,
-			"dur": 1.6, "attack": 0.4, "decay": 0.3, "sustain": 0.7,
-			"release": 0.6, "noise": 0.12, "gain": 0.22}))
-	_tick = Synth.build({"wave": Synth.Wave.NOISE, "f0": 180.0, "f1": 90.0,
-		"dur": 0.06, "attack": 0.001, "decay": 0.02, "sustain": 0.2,
-		"release": 0.03, "noise": 1.0, "gain": 0.16})
+	if _streams_cache.is_empty():
+		var c_bass: Array[AudioStreamWAV] = []
+		var c_arp: Array[AudioStreamWAV] = []
+		var c_pedal: Array[AudioStreamWAV] = []
+		for d in SCALE.size():
+			# Bass: long, soft, low. The floor the rest sits on.
+			c_bass.append(Synth.build({"wave": Synth.Wave.SAW,
+				"f0": _hz(d, 0), "f1": _hz(d, 0) * 0.995, "dur": 1.1,
+				"attack": 0.06, "decay": 0.25, "sustain": 0.55, "release": 0.5,
+				"gain": 0.30}))
+			# Arp: short plucks two octaves up.
+			c_arp.append(Synth.build({"wave": Synth.Wave.SQUARE,
+				"f0": _hz(d, 2), "f1": _hz(d, 2), "dur": 0.16,
+				"attack": 0.004, "decay": 0.05, "sustain": 0.35, "release": 0.09,
+				"gain": 0.13}))
+		# The pedal is deliberately OUTSIDE the scale — a tritone against the root.
+		# It is the sound of something being in the arena that should not be.
+		for k in 2:
+			c_pedal.append(Synth.build({"wave": Synth.Wave.SAW,
+				"f0": ROOT_HZ * pow(2.0, (6.0 + 12.0 * float(k)) / 12.0),
+				"f1": ROOT_HZ * pow(2.0, (6.0 + 12.0 * float(k)) / 12.0) * 1.01,
+				"dur": 1.6, "attack": 0.4, "decay": 0.3, "sustain": 0.7,
+				"release": 0.6, "noise": 0.12, "gain": 0.22}))
+		var c_tick := Synth.build({"wave": Synth.Wave.NOISE, "f0": 180.0, "f1": 90.0,
+			"dur": 0.06, "attack": 0.001, "decay": 0.02, "sustain": 0.2,
+			"release": 0.03, "noise": 1.0, "gain": 0.16})
+		_streams_cache = {"bass": c_bass, "arp": c_arp, "pedal": c_pedal, "tick": c_tick}
+	_bass = _streams_cache["bass"]
+	_arp = _streams_cache["arp"]
+	_pedal = _streams_cache["pedal"]
+	_tick = _streams_cache["tick"]
 
 	for i in VOICES:
 		var p := AudioStreamPlayer.new()

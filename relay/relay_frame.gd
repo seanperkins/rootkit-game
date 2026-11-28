@@ -47,8 +47,10 @@ static func decode_op(bytes: PackedByteArray) -> Dictionary:
 
 static func _primitive(x) -> bool:
 	match typeof(x):
-		TYPE_STRING, TYPE_INT, TYPE_FLOAT, TYPE_BOOL:
+		TYPE_STRING, TYPE_INT, TYPE_BOOL:
 			return true
+		TYPE_FLOAT:
+			return is_finite(float(x))
 		TYPE_ARRAY:
 			for e in x:
 				if typeof(e) != TYPE_INT and typeof(e) != TYPE_STRING:

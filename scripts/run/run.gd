@@ -147,6 +147,7 @@ const KNOCK_DECAY := 6.0
 
 ## CONE's arc, half-angle in radians. 45 degrees either side of the aim.
 const CONE_HALF_ANGLE := 0.785
+const COS_CONE_HALF_ANGLE := 0.7073882691671998 # DetMath.dcos(0.785)
 ## Half-width of the beam capsule. The grid query around the capsule midpoint
 ## uses radius / 2 + BEAM_HALF_WIDTH and filters on centre distance; the
 ## farthest centre the keep test accepts is a far corner at perpendicular
@@ -350,7 +351,12 @@ var _round_open := false
 ## every time; fused modules by recipe index; -1 is the salvage card.
 var _modules: Array = []
 var _module_index: Dictionary = {}
+var _recipes: Array = []
 var _recipe_index: Dictionary = {}     # fused module id -> RecipeTable index
+var _tracer_index := 0
+var _is_miniboss_type: PackedByteArray
+var _homing_sin: PackedFloat64Array
+var _homing_cos: PackedFloat64Array
 const FUSED_BASE := -2
 ## Out of the entity grid, and therefore untouchable and harmless.
 ## How lit each enemy is from a hit landed this tick, decayed in _age_fx and
@@ -1129,6 +1135,11 @@ func accept_reconnect(body: Dictionary, peer: int) -> int:
 			{"descriptor": es.descriptor, "slot": slot}, peer)
 		_transport.send_control(Protocol.Message.RESYNC, r, {"clears_end": clears})
 		_transport.send_control(Protocol.Message.PRESENT, r, {"slot": slot})
+		# In relayed mode, broadcast only walks slot_of_peer, which does not
+		# contain the returnee until r + 1. Send RESYNC/PRESENT directly too.
+		if _transport.relayed and not _transport.slot_of_peer.has(peer):
+			_transport.send_control(Protocol.Message.RESYNC, r, {"clears_end": clears}, peer)
+			_transport.send_control(Protocol.Message.PRESENT, r, {"slot": slot}, peer)
 	return slot
 
 ## Host: the returnee vanished before its boundary. The latch clears and
@@ -1268,6 +1279,8 @@ func apply_snapshot(bytes: PackedByteArray, r: int) -> bool:
 	return true
 
 func _on_snapshot(tick_label: int, bytes: PackedByteArray) -> void:
+	if _session.role == NetworkSession.Role.HOST:
+		return
 	apply_snapshot(bytes, tick_label)
 
 ## The per-tick recovery bookkeeping, above the guard. The host holds at R + 1
@@ -1507,8 +1520,6 @@ func _ready() -> void:
 	thresholds = PackedFloat32Array()
 	thresholds.resize(enemy_types.size())
 	_refresh_thresholds()
-	for i in enemy_types.size():
-		thresholds[i] = enemy_types[i].corruption_threshold
 
 	# A window that follows the PARTY, not the arena. See Grid._init: every query
 	# in this game is near a player, so indexing the whole map spends per-tick
@@ -1542,9 +1553,9 @@ func _ready() -> void:
 	_modules = ModuleTable.all()
 	for mi in _modules.size():
 		_module_index[_modules[mi].id] = mi
-	var recipes := RecipeTable.all()
-	for ri in recipes.size():
-		_recipe_index[recipes[ri].fused.id] = ri
+	_recipes = RecipeTable.all()
+	for ri in _recipes.size():
+		_recipe_index[_recipes[ri].fused.id] = ri
 	_build_manifest()
 	terrain = _make_subnet_terrain(subnet, route_active)
 	var spawn_error := terrain.generation_error
@@ -1596,10 +1607,14 @@ func _ready() -> void:
 	for wi in enemy_types.size():
 		var hp0: float = enemy_types[wi].integrity
 		_hit_weight[wi] = 0 if hp0 < 20.0 else (1 if hp0 < 80.0 else 2)
+	_is_miniboss_type = PackedByteArray()
+	_is_miniboss_type.resize(enemy_types.size())
 	_execute_immune_type = PackedByteArray()
 	_execute_immune_type.resize(enemy_types.size())
 	for mi_t in enemy_types.size():
-		_execute_immune_type[mi_t] = 1 if _is_miniboss(mi_t) else 0
+		var is_mb: bool = enemy_types[mi_t].id in SpawnDirector.MINIBOSS_IDS
+		_is_miniboss_type[mi_t] = 1 if is_mb else 0
+		_execute_immune_type[mi_t] = 1 if (is_mb or enemy_types[mi_t].id in EnemyTable.BOSS_IDS) else 0
 	_hit_flash = PackedFloat32Array(); _hit_flash.resize(MAX_ENEMIES)
 	_arriving = PackedFloat32Array(); _arriving.resize(MAX_ENEMIES)
 	_no_grid = PackedByteArray(); _no_grid.resize(MAX_ENEMIES)
@@ -1612,6 +1627,8 @@ func _ready() -> void:
 			_fork_bomb_index = _k
 		elif enemy_types[_k].id == &"packet_filter":
 			_packet_filter_index = _k
+		elif enemy_types[_k].id == &"tracer":
+			_tracer_index = _k
 	_slow_factor = PackedFloat32Array(); _slow_factor.resize(MAX_ENEMIES)
 	_worm_id = PackedInt32Array(); _worm_id.resize(MAX_ENEMIES)
 	_worm_seg = PackedInt32Array(); _worm_seg.resize(MAX_ENEMIES)
@@ -1817,9 +1834,18 @@ func _recompile(slot: int = -1) -> void:
 ## by gid; an empty entry executes nothing.
 func _rebuild_execute_table() -> void:
 	_execute_by_exploit.resize(resolved.size())
+	_homing_sin.resize(resolved.size())
+	_homing_cos.resize(resolved.size())
 	for i in resolved.size():
 		var r: ResolvedExploit = resolved[i]
 		_execute_by_exploit[i] = r.execute_below if r != null else 0.0
+		if r != null and r.homing > 0.0:
+			var max_turn := r.homing * SessionRules.TICK_DT
+			_homing_sin[i] = DetMath.dsin(max_turn)
+			_homing_cos[i] = DetMath.dcos(max_turn)
+		else:
+			_homing_sin[i] = 0.0
+			_homing_cos[i] = 1.0
 
 # ------------------------------------------------------- exploit ownership ---
 #
@@ -1914,15 +1940,6 @@ func _party_bounds() -> Rect2:
 		else:
 			r = r.expand(player_pos[s])
 	return r
-
-func _party_centroid() -> Vector2:
-	var sum := Vector2.ZERO
-	var n := 0
-	for s in SessionRules.MAX_PLAYERS:
-		if slot_state[s] == SlotState.LIVE:
-			sum += player_pos[s]
-			n += 1
-	return sum / float(n) if n > 0 else player_pos[local_slot]
 
 ## The next LIVE slot in a deterministic round-robin, for rules that spread work
 ## across the party — spawn rings, set-piece entrances, block placement. Each
@@ -2047,6 +2064,8 @@ func _report_checksum() -> void:
 	var h := _state_hash()
 	lockstep.submit_checksum(local_slot, tick, h)
 	_transport.send_checksum(tick, h)
+	if tick > Lockstep.RING:
+		lockstep.prune_checksums(tick - Lockstep.RING - 1)
 
 ## Control messages the transport validated, drained above the guard and
 ## dispatched here. Later tasks add ABSENT/PRESENT and the ending barrier.
@@ -2055,11 +2074,14 @@ func _drain_inbox() -> void:
 		var msg: Dictionary = _session.inbox.pop_front()
 		var body: Dictionary = msg["body"]
 		var peer := int(msg["peer"])
+		var from_host := _session.role != NetworkSession.Role.HOST \
+			and (_transport == null or peer == Transport.HOST_PEER)
 		match int(msg["kind"]):
 			Protocol.Message.RESYNC:
-				if body.get("clears_end", false):
-					_session.cancel_no_live_check()
-				announce_resync(int(body["tick"]))
+				if from_host:
+					if body.get("clears_end", false):
+						_session.cancel_no_live_check()
+					announce_resync(int(body["tick"]))
 			Protocol.Message.HELLO:
 				if _session.role == NetworkSession.Role.HOST:
 					_pending_hello.append([body, peer])
@@ -2071,19 +2093,22 @@ func _drain_inbox() -> void:
 					request_park(int(_transport.slot_of_peer[peer]))
 					_transport.drop_peer(peer)
 			Protocol.Message.ABSENT:
-				if _session.role != NetworkSession.Role.HOST:
+				if from_host:
 					_pending_absent[int(body["slot"])] = int(body["tick"])
 			Protocol.Message.PRESENT:
-				if _session.role != NetworkSession.Role.HOST:
+				if from_host:
 					_pending_present[int(body["slot"])] = int(body["tick"])
 			Protocol.Message.END_CANDIDATE:
-				if _transport != null and _transport.slot_of_peer.has(peer):
+				if _session.role == NetworkSession.Role.HOST and _transport != null \
+						and _transport.slot_of_peer.has(peer):
 					receive_end_candidate(int(_transport.slot_of_peer[peer]),
 						int(body["tick"]), int(body["outcome"]), int(body["hash"]))
 			Protocol.Message.END_CHECK:
-				receive_end_check(int(body["tick"]))
+				if from_host:
+					receive_end_check(int(body["tick"]))
 			Protocol.Message.END:
-				receive_end(int(body["tick"]), int(body["outcome"]))
+				if from_host:
+					receive_end(int(body["tick"]), int(body["outcome"]))
 			_:
 				pass
 
@@ -2272,11 +2297,14 @@ func _poll_local_input() -> void:
 		move = Vector2.ZERO
 		aim = Vector2.ZERO
 		_local_choice = Vector3i(-1, -1, -1)
-	# The sampled intent is visible immediately for the local slot; the value
-	# the simulation actually applies is whatever the ring hands back for the
-	# tick it executes, which at delay zero is this same record.
-	inputs[local_slot] = move
-	aims[local_slot] = _sanitise_aim(aim)
+	# Only mirror sampled intent directly in zero-delay solo (used by direct
+	# unit tests calling _poll_local_input in isolation). In co-op, inputs/aims
+	# are hashed/snapshotted simulation state and must be written exclusively
+	# when consumed from the ring in _apply_records(), never before recovery
+	# snapshots or END_CHECK hashing.
+	if lockstep.delay == 0 and _session.role == NetworkSession.Role.SOLO:
+		inputs[local_slot] = move
+		aims[local_slot] = _sanitise_aim(aim)
 	# Submit the FULL record — movement plus any staged choice — for the tick
 	# this peer is running ahead. The staged choice is consumed only when the
 	# submit lands; a duplicate for a tick already recorded leaves it for the
@@ -2382,7 +2410,7 @@ func _step1_spawn(dt: float) -> void:
 	for s in director.step(dt, player_pos[ring_slot], SPAWN_RING):
 		var ti: int = s[0]
 		if route_active == 4 and (director.spawned + director.dropped) % 3 == 2:
-			ti = EnemyTable.index_of(&"tracer")
+			ti = _tracer_index
 		s[1] = _spawn_at(s[1])
 		if ti == WORM_TYPE:
 			if _spawn_worm(s[1]):
@@ -2461,7 +2489,7 @@ func is_arriving(i: int) -> bool:
 	return i >= 0 and i < _arriving.size() and _arriving[i] > 0.0
 
 func _is_miniboss(type_index: int) -> bool:
-	return enemy_types[type_index].id in SpawnDirector.MINIBOSS_IDS
+	return _is_miniboss_type[type_index] != 0
 
 ## Splits land AFTER step 9, never inside the drain — the same once-per-tick
 ## discipline the subnet advance keeps.
@@ -2660,7 +2688,9 @@ func _step2_integrate(dt: float) -> void:
 			# Re-anchored on the OWNING slot: an orbiter rides the player who
 			# fired it, never whoever happens to be slot zero.
 			var anchor := maxi(_owner_slot(_proj_owner[i]), 0)
-			projectiles.pos[i] = player_pos[anchor] + DetMath.unit(_orbit_phase[i]) * 92.0
+			var or_r := _resolved(_proj_owner[i])
+			var dist := or_r.radius if or_r != null and or_r.radius > 0.0 else 92.0
+			projectiles.pos[i] = player_pos[anchor] + DetMath.unit(_orbit_phase[i]) * dist
 			continue
 		# Mines sit still until something is close enough, then go off.
 		if _mine_left[i] > 0.0:
@@ -2701,9 +2731,14 @@ func _step2_integrate(dt: float) -> void:
 				# disagrees with the double path on 78.6% of calls.
 				var want := DetMath.angle(enemies.pos[tj] - projectiles.pos[i])
 				var have := DetMath.angle(projectiles.vel[i])
-				var turn := clampf(wrapf(want - have, -PI, PI),
-					-pr.homing * dt, pr.homing * dt)
-				projectiles.vel[i] = DetMath.rotate(projectiles.vel[i], turn)
+				var max_turn := pr.homing * dt
+				var diff := wrapf(want - have, -PI, PI)
+				if diff >= max_turn:
+					projectiles.vel[i] = DetMath.rotate_sc(projectiles.vel[i], _homing_sin[pe], _homing_cos[pe])
+				elif diff <= -max_turn:
+					projectiles.vel[i] = DetMath.rotate_sc(projectiles.vel[i], -_homing_sin[pe], _homing_cos[pe])
+				else:
+					projectiles.vel[i] = DetMath.rotate(projectiles.vel[i], diff)
 		projectiles.pos[i] += projectiles.vel[i] * dt
 		# Population stores no scalar speed, so the step is the velocity's
 		# length: one sqrt per live projectile per tick, bounded by
@@ -2885,7 +2920,7 @@ func _step4_steer() -> void:
 func _fire_trigger(kind: int) -> void:
 	for ei in resolved.size():
 		var r: ResolvedExploit = resolved[ei]
-		if r != null and not r.inert and r.trigger_kind == kind:
+		if r != null and not r.inert and r.trigger_kind == kind and _is_live(_owner_slot(ei)):
 			_try_event_fire(ei, r)
 
 ## Bounded for the same reason FIRE_BUDGET bounds the interval path: a stat that
@@ -3002,7 +3037,7 @@ func _emit_vector(ei: int, r: ResolvedExploit) -> void:
 				if to_e.length_squared() < 0.01:
 					_hit(ei, r, cj)
 					continue
-				if absf(DetMath.angle_between(to_e.normalized(), cdir)) <= CONE_HALF_ANGLE:
+				if to_e.normalized().dot(cdir) >= COS_CONE_HALF_ANGLE:
 					_hit(ei, r, cj)
 		Module.VectorKind.PULSE:
 			_fx.append([FxKind.PULSE, at, Vector2.RIGHT, r.radius, FX_LIFE * 1.6, Color(0.9, 1.4, 2.2)])
@@ -3142,6 +3177,8 @@ func _hit(ei: int, r: ResolvedExploit, target: int,
 		r.damage * _facing_scale(target, from))
 	if r.corruption > 0.0 and r.has_tag(&"corruption"):
 		queue.append(HitQueue.Kind.CORRUPTION, ei, target, enemies.generation[target], r.corruption)
+	if r.slow_amount > 0.0 and r.slow_duration > 0.0 and r.has_tag(&"slow"):
+		apply_slow(target, clampf(1.0 - r.slow_amount, 0.1, 1.0), r.slow_duration)
 
 ## How much of a hit lands, given where it came from.
 ##
@@ -3227,10 +3264,9 @@ func _step6_detect(dt: float) -> void:
 	# test re-hits the same enemy every tick it overlaps, so damage would scale
 	# INVERSELY with projectile speed and pierce would have no meaning.
 	for i in projectiles.count:
-		# Travel expiry marks projectiles dead back in step 2, so a dead one can
-		# reach this loop — it could not before, and without this guard it still
-		# lands a hit on its expiry tick.
-		if projectiles.state[i] != Population.ALIVE:
+		# Travel expiry marks projectiles dead back in step 2, and mines resolve
+		# solely through their proximity fuse + _detonate() in _step2_integrate.
+		if projectiles.state[i] != Population.ALIVE or _mine_left[i] > 0.0:
 			continue
 		var n := grid.query_radius_into(projectiles.pos[i],
 			PROJECTILE_RADIUS + ENEMY_RADIUS, _buf, Grid.M_ENEMY)
@@ -3331,10 +3367,21 @@ func _damage_player(slot: int, amount: float) -> void:
 
 ## Fire every exploit on ONE slot's build whose trigger matches.
 func _fire_trigger_for(slot: int, kind: int) -> void:
+	if not _is_live(slot):
+		return
 	for ei in _slot_exploits(slot):
 		var r: ResolvedExploit = resolved[ei]
 		if not r.inert and r.trigger_kind == kind:
 			_try_event_fire(ei, r)
+
+## Heal a LIVE slot and re-arm ON_LOW_INTEGRITY once back above the threshold.
+func _heal_player(slot: int, amount: float) -> void:
+	if not _is_live(slot) or amount <= 0.0:
+		return
+	var cap := _eff_integrity(slot)
+	player_health[slot] = minf(cap, player_health[slot] + amount)
+	if player_health[slot] >= cap * LOW_INTEGRITY_FRACTION:
+		_low_armed[slot] = 1
 
 ## Extracted so the zone pass can reach it: a hazard kills exactly the way a
 ## swarm does, and two copies of the banking rules would drift. Per SLOT: the
@@ -3593,6 +3640,7 @@ func _step6b_hostiles(dt: float) -> void:
 					gone = true
 					break
 		if gone:
+			_hostile_life[i] = _hostile_life[hostiles.count - 1]
 			hostiles.despawn(i)
 			continue        # despawn swaps the last element in; do NOT advance
 		i += 1
@@ -3643,8 +3691,6 @@ func _ambush(i: int, sp: float, to_player: Vector2, dt: float) -> Vector2:
 	_ai_timer[i] -= dt
 	match _ai_phase[i]:
 		AM_SUBMERGED:
-			if _submerged[i] == 0 and enemy_types[enemies.type_index[i]].id == &"null_ptr":
-				_leave_afterimage(enemies.pos[i])
 			_submerged[i] = 1
 			if _ai_timer[i] <= 0.0:
 				_ai_phase[i] = AM_SURFACING
@@ -3663,6 +3709,8 @@ func _ambush(i: int, sp: float, to_player: Vector2, dt: float) -> Vector2:
 		_:
 			_submerged[i] = 0
 			if _ai_timer[i] <= 0.0:
+				if enemy_types[enemies.type_index[i]].id == &"null_ptr":
+					_leave_afterimage(enemies.pos[i])
 				_ai_phase[i] = AM_SUBMERGED
 				_ai_timer[i] = AMBUSH_UNDER
 				_submerged[i] = 1
@@ -3738,7 +3786,7 @@ func _step2b_zones(dt: float) -> void:
 		# corruption is the flip channel — so without this an arriving ICE could
 		# flip mid-entrance, invisible, and the flip guard, the boss spawn and
 		# the win condition all key off EnemyTable.ICE.
-		if _arriving[i] > 0.0 or (not _sentinel_exposed and enemies.type_index[i] == _boss_row):
+		if _arriving[i] > 0.0 or _submerged[i] != 0 or (not _sentinel_exposed and enemies.type_index[i] == _boss_row):
 			continue
 		# The baked zone grid, indexed INLINE: six hundred calls into
 		# terrain.zone_at a tick were most of this step's cost, and the lookup
@@ -3781,15 +3829,17 @@ func _steps78_drain() -> void:
 				queue.amount[keep] = queue.amount[q]
 				keep += 1
 			queue.count = keep
-		var worm_before := {}
-		if subnet == 2 and _worm_regens_left > 0:
+		var track_worm := subnet == 2 and _worm_regens_left > 0
+		var worm_before: Dictionary
+		if track_worm:
+			worm_before = {}
 			for i in enemies.count:
 				if _is_boss_type(enemies.type_index[i]): worm_before[i] = enemies.integrity[i]
-		var hits_before := queue.hit_count
 		var resolved_n := queue.drain_pass(enemies, thresholds, _spawn_hp,
 			_execute_by_exploit, _execute_immune_type)
-		for i in worm_before:
-			if enemies.integrity[i] < worm_before[i]: _worm_boss_hit_this_interval = true
+		if track_worm:
+			for i in worm_before:
+				if enemies.integrity[i] < worm_before[i]: _worm_boss_hit_this_interval = true
 
 		# Flash every target hit in THIS pass: 0 ..< hit_count, not
 		# hits_before ..< hit_count. `drain_pass` zeroes hit_count on entry
@@ -3823,7 +3873,7 @@ func _steps78_drain() -> void:
 		# Self-attribution makes ON_HIT depend on its own output, which cannot
 		# bootstrap. Fired once per pass, not once per hit, so a 300-enemy aura
 		# cannot turn one tick into N**8 events.
-		if queue.hit_count > hits_before:
+		if queue.hit_count > 0:
 			# For each SLOT that landed a hit this pass — any exploit of that
 			# slot's build, not only the one that hit, because self-attribution
 			# cannot bootstrap — but never another player's build.
@@ -3920,8 +3970,7 @@ func _on_death(i: int) -> void:
 		_fire_trigger_for(ks, Module.TriggerKind.ON_KILL)
 		var killer := _resolved(killer_gid)
 		if killer != null and killer.lifesteal > 0.0:
-			player_health[ks] = minf(_eff_integrity(ks),
-				player_health[ks] + killer.lifesteal)
+			_heal_player(ks, killer.lifesteal)
 
 ## A flipped enemy drops the same shards a killed one does, so a corruption
 ## build does not starve its own level-ups in proportion to how well it works.
@@ -3948,10 +3997,18 @@ func _on_flip(i: int) -> void:
 	var corr := 6.0
 	if src != null:
 		corr = maxf(src.corruption, 1.0)
+	var best_ratio := BOTNET_BASE_RATIO
+	var best_life := BOTNET_BASE_LIFETIME
+	for r in resolved:
+		if r != null and not r.inert:
+			if r.botnet_damage_ratio > best_ratio:
+				best_ratio = r.botnet_damage_ratio
+			if r.botnet_lifetime > best_life:
+				best_life = r.botnet_lifetime
 	var bi := botnet.spawn(enemies.pos[i], Vector2.ZERO, 1.0, ENEMY_RADIUS, 0)
 	if bi >= 0:
-		_botnet_ratio[bi] = BOTNET_BASE_RATIO * corr
-		_botnet_life[bi] = BOTNET_BASE_LIFETIME
+		_botnet_ratio[bi] = best_ratio * corr
+		_botnet_life[bi] = best_life
 
 ## The botnet is ONE shared pool, so its cap SUMS over every slot's build — the
 ## one offensive stat that folds across players rather than per owner.
@@ -4200,10 +4257,19 @@ func _step2d_collapse(dt: float) -> void:
 ## block where it stands. Naming them here would read as a despawn-on-pause rule
 ## that never fires.
 func _step2e_blocks(dt: float) -> void:
-	# A live block is HELD by the nearest LIVE slot; a block yet to spawn is
-	# placed around the next slot in the cycle, so blocks appear across the
-	# party rather than always beside slot zero.
-	var anchor := _nearest_live(blocks.pos) if blocks.alive else _next_live_cycle()
+	# A live block is HELD by the nearest LIVE slot; a block about to spawn is
+	# placed around the next slot in the cycle without advancing the cursor on
+	# non-spawning ticks (which would otherwise break 2P/4P parity).
+	var anchor := -1
+	if blocks.alive:
+		anchor = _nearest_live(blocks.pos)
+	elif phase == Phase.FIGHTING and blocks.elapsed + dt >= blocks.next_at:
+		anchor = _next_live_cycle()
+	else:
+		var live := _live_slots()
+		if live.is_empty():
+			return
+		anchor = live[0]
 	if anchor < 0:
 		return
 	if blocks.tick(dt, player_pos[anchor], phase == Phase.FIGHTING,
@@ -4262,7 +4328,7 @@ func _block_heal(holder: int) -> bool:
 	# measured against. There is no `integrity` member.
 	var cap := _eff_integrity(holder)
 	if _is_live(holder) and player_health[holder] < cap:
-		player_health[holder] = minf(cap, player_health[holder] + cap * 0.25)
+		_heal_player(holder, cap * 0.25)
 		emit_signal("stats_changed")
 		return true
 	salvage += 150 * subnet
@@ -4373,13 +4439,19 @@ func _advance_subnet() -> void:
 	_pending_splits.clear()
 	_worm_trail.clear()
 	_worm_cursor.clear()
-	# Every LIVE slot is healed by the clear — a teammate who limped through the
-	# gate is as cleared as the one who killed ICE.
+	# Every LIVE slot is healed by the clear, and any DEAD co-op teammate is
+	# rebooted at 50% integrity for the next subnet so an early death does not
+	# force 15+ minutes of spectating across subsequent subnets.
 	for s in SessionRules.MAX_PLAYERS:
-		if slot_state[s] != SlotState.LIVE:
-			continue
-		var cap := _eff_integrity(s)
-		player_health[s] = minf(cap, player_health[s] + cap * SUBNET_CLEAR_HEAL)
+		if slot_state[s] == SlotState.LIVE:
+			var cap := _eff_integrity(s)
+			_heal_player(s, cap * SUBNET_CLEAR_HEAL)
+		elif slot_state[s] == SlotState.DEAD:
+			slot_state[s] = SlotState.LIVE
+			var cap := _eff_integrity(s)
+			player_health[s] = cap * 0.50
+			_low_armed[s] = 1
+			player_iframe[s] = IFRAMES
 	director.reset()
 	director.rate_mult = float(_players) * (RouteTable.RATE[route_active] if route_active >= 0 else 1.0)
 	_refresh_thresholds()
@@ -4487,9 +4559,8 @@ func _decode_card(code: int) -> Module:
 		return _modules[code]
 	if code <= FUSED_BASE:
 		var ri := FUSED_BASE - code
-		var recipes := RecipeTable.all()
-		if ri >= 0 and ri < recipes.size():
-			return recipes[ri].fused
+		if ri >= 0 and ri < _recipes.size():
+			return _recipes[ri].fused
 	return null
 
 ## The index of a target in a legal_targets list, by FIELDS: the list is
@@ -4558,13 +4629,12 @@ func _apply_choice(slot: int, card: int, target: int, offer: int) -> void:
 		elif card >= 0 and card * 2 + 1 < contents.size():
 			var ex_i := contents[card * 2]
 			var ri := contents[card * 2 + 1]
-			var recipes := RecipeTable.all()
-			if ri < 0 or ri >= recipes.size():
+			if ri < 0 or ri >= _recipes.size():
 				return
 			var lo: Loadout = loadouts[slot]
-			if not lo.can_fuse(ex_i, recipes[ri].fused):
+			if not lo.can_fuse(ex_i, _recipes[ri].fused):
 				return
-			lo.fuse(ex_i, recipes[ri].fused)
+			lo.fuse(ex_i, _recipes[ri].fused)
 			_recompile(slot)
 		else:
 			return
@@ -4682,13 +4752,12 @@ func _emit_local_offer() -> void:
 		emit_signal("route_offered")
 		return
 	if int(open["kind"]) == OfferKind.FUSION:
-		var recipes := RecipeTable.all()
 		var matches := []
 		var k := 0
 		while k * 2 + 1 < contents.size():
 			var ri := contents[k * 2 + 1]
-			if ri >= 0 and ri < recipes.size():
-				matches.append([contents[k * 2], recipes[ri]])
+			if ri >= 0 and ri < _recipes.size():
+				matches.append([contents[k * 2], _recipes[ri]])
 			k += 1
 		_pending_fusions = matches
 		emit_signal("fusion_offered", matches)
@@ -5095,12 +5164,9 @@ func _visible_world_rect() -> Rect2:
 	# lattice, the props walk and the voided-ground runs — draws every extra
 	# unit of it. Presentation only; all three callers are _draw.
 	var vp := get_viewport_rect().size * 0.6
-	var half := Vector2.ZERO
-	for c in [Vector2(vp.x, vp.y), Vector2(vp.x, -vp.y),
-			Vector2(-vp.x, vp.y), Vector2(-vp.x, -vp.y)]:
-		var w := from_iso(c)
-		half.x = maxf(half.x, absf(w.x))
-		half.y = maxf(half.y, absf(w.y))
+	var w0 := from_iso(Vector2(vp.x, vp.y))
+	var w1 := from_iso(Vector2(vp.x, -vp.y))
+	var half := Vector2(maxf(absf(w0.x), absf(w1.x)), maxf(absf(w0.y), absf(w1.y)))
 	return Rect2(player_pos[view_slot] - half, half * 2.0)
 
 ## Ground the collapse has already taken, as horizontal RUNS of cells, clipped
@@ -5738,6 +5804,9 @@ func _build_manifest() -> void:
 			"_live_pos": "per-tick cache packed in _step2_integrate",
 			"_live_of": "per-tick cache packed in _step2_integrate",
 			"_execute_by_exploit": "derived: _rebuild_execute_table on recompile",
+			"_homing_sin": "derived: _rebuild_execute_table on recompile",
+			"_homing_cos": "derived: _rebuild_execute_table on recompile",
+			"_is_miniboss_type": "constant per enemy type",
 			"_execute_immune_type": "constant per enemy type",
 			"_pending_fusions": "presentation: derived from _offer_open by _emit_local_offer",
 			"_stalled_ticks": "transport liveness, local",
@@ -5748,7 +5817,8 @@ func _build_manifest() -> void:
 			"_rec_moves": "take buffer", "_rec_aims": "take buffer", "_rec_cards": "take buffer",
 			"_rec_targets": "take buffer", "_rec_offers": "take buffer",
 			"_modules": "constant table cache", "_module_index": "constant",
-			"_recipe_index": "constant",
+			"_recipes": "constant table cache", "_recipe_index": "constant",
+			"_tracer_index": "constant",
 			"_target_slot": "scratch: set at the top of _behave",
 			"_hit_weight": "constant per enemy type",
 			"_no_grid": "rebuilt whole in _step3_rebuild before the grid reads it",
@@ -5815,14 +5885,14 @@ func _build_manifest() -> void:
 		},
 		"blocks": {},
 		"director": {"waves": "constant"},
-		"flow_field": {},
+		"flow_field": {"_queue": "scratch"},
 		"grid": {
 			"cell_size": "rebuilt before first read", "_cols": "rebuilt",
 			"_rows": "rebuilt", "_ncells": "rebuilt", "_origin": "rebuilt",
 			"_max_cols": "constant", "_max_rows": "constant", "_max_cells": "constant",
 			"_cell_start": "rebuilt", "_cell_count": "rebuilt", "_cursor": "rebuilt",
 			"_touched": "rebuilt", "_touched_n": "rebuilt", "_items": "rebuilt",
-			"_item_pos": "rebuilt", "_item_mask": "rebuilt",
+			"_item_pos": "rebuilt", "_item_mask": "rebuilt", "_item_cell": "rebuilt",
 		},
 		"hit_queue": {
 			"kind": "begin_tick before first read", "source_exploit": "begin_tick",
@@ -5841,6 +5911,7 @@ func _build_manifest() -> void:
 			"_present_mask": "derived: _sync_ring_roster",
 			"_live_mask": "derived: _sync_ring_roster", "_players": "constant",
 			"_checksums": "arrival state: peer reports, never simulation",
+			"_first_desync_tick": "derived from _checksums",
 		},
 	}
 	# `inputs` IS carried; the empty reason above is a guard against listing it
@@ -6346,6 +6417,7 @@ func _after_restore(after_tick: int, raw: Dictionary) -> void:
 	_pending_splits.clear()
 	_enemy_target.fill(-1)
 	_refresh_live_cache()
+	_depth_sort()
 	player_render_pos = player_pos.duplicate()
 	alive = _any_live()
 	# The restored world's verdict replaces this peer's own: a false ending is
@@ -6411,7 +6483,7 @@ func _place_network_op() -> void:
 		return
 
 func _step_network_ops(dt: float) -> void:
-	if phase == Phase.FIGHTING and terrain.room_unlocked and not room_claimed:
+	if (phase == Phase.FIGHTING or phase == Phase.CLEARED) and terrain.room_unlocked and not room_claimed:
 		for s in _live_slots():
 			if player_pos[s].distance_squared_to(terrain.room_rect.get_center()) < 90.0 * 90.0:
 				room_claimed = true
@@ -6455,7 +6527,7 @@ func _step_network_ops(dt: float) -> void:
 					_offer_cards(s, CardMode.RANK_ONLY, null)
 				if subnet == 3:
 					for s in _live_slots():
-						player_health[s] = minf(_eff_integrity(s), player_health[s] + _eff_integrity(s) * 0.20)
+						_heal_player(s, _eff_integrity(s) * 0.20)
 			emit_signal("stats_changed")
 	elif subnet == 2:
 		# Captured relay: nearby players share a shield recharge and combine
@@ -6470,6 +6542,8 @@ func _step_network_ops(dt: float) -> void:
 		for s in linked:
 			player_shield[s] = maxf(player_shield[s], minf(18.0, player_shield[s] + 2.0 * linked.size()))
 		for i in enemies.count:
+			if _arriving[i] > 0.0 or _submerged[i] != 0:
+				continue
 			if enemies.pos[i].distance_squared_to(ops_pos) <= RELAY_RADIUS * RELAY_RADIUS:
 				queue.append(HitQueue.Kind.DAMAGE, -1, i, enemies.generation[i], 6.0 * linked.size())
 
@@ -6519,6 +6593,23 @@ func _finish_route_vote() -> void:
 	feel.emit("teleport_charge")
 
 func _draw_network_ops() -> void:
+	if terrain != null and terrain.room_unlocked and not room_claimed \
+			and (phase == Phase.FIGHTING or phase == Phase.CLEARED):
+		var archive_pos := terrain.room_rect.get_center()
+		var archive_iso := to_iso(archive_pos)
+		var ac := Color(0.45, 1.0, 0.78)
+		_draw_ring(archive_pos, 90.0, Color(ac, 0.55), 2.0)
+		draw_string(ThemeDB.fallback_font, archive_iso + Vector2(-46, -18), "ARCHIVE", HORIZONTAL_ALIGNMENT_LEFT, -1, 13, ac)
+		var p_iso := to_iso(player_render_pos[view_slot])
+		var delta := archive_iso - p_iso
+		if delta.length() > 360.0:
+			var dir := delta.normalized()
+			var tip := p_iso + dir * 240.0
+			var perp := Vector2(-dir.y, dir.x)
+			draw_colored_polygon(PackedVector2Array([tip, tip - dir * 14.0 + perp * 8.0, tip - dir * 14.0 - perp * 8.0]), ac)
+			draw_string(ThemeDB.fallback_font, tip - dir * 32.0 + Vector2(-34, 4),
+				"ARCHIVE %dm" % int(player_pos[view_slot].distance_to(archive_pos)),
+				HORIZONTAL_ALIGNMENT_LEFT, -1, 11, ac)
 	if ops_state == 0 or phase != Phase.FIGHTING or director.boss_spawned:
 		return
 	var c := Color(0.3, 0.9, 0.95) if ops_state == 1 else Color(0.4, 1.0, 0.6)

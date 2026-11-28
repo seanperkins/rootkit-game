@@ -1,11 +1,21 @@
 shader_type canvas_item;
+render_mode unshaded;
 
 // Procedural hardware: dark armor, a bright bevel, and a small emissive core.
 // r = identity, g = screen-facing angle (zero faces up), b = stable phase,
 // a = boss integrity / spawn integrity. Other glyphs ignore this channel.
 // All animation is presentation-only; the four packed MultiMeshes stay intact.
 varying flat vec4 design;
-void vertex() { design = INSTANCE_CUSTOM; }
+varying flat vec4 v_anim; // (cos(g), sin(g), pulse, heartbeat)
+void vertex() {
+	design = INSTANCE_CUSTOM;
+	v_anim = vec4(
+		cos(INSTANCE_CUSTOM.g),
+		sin(INSTANCE_CUSTOM.g),
+		0.88 + 0.12 * sin(TIME * 3.0 + INSTANCE_CUSTOM.b * 6.2832),
+		0.88 + 0.12 * sin(TIME * 4.0 + INSTANCE_CUSTOM.b * 6.2832)
+	);
+}
 
 float box(vec2 p, vec2 b) {
 	vec2 q = abs(p) - b;
@@ -17,13 +27,13 @@ float diamond(vec2 p, float r) { return (abs(p.x) + abs(p.y) - r) * 0.7071; }
 void fragment() {
 	// QuadMesh UVs have V increasing upward; canvas facing uses Y downward.
 	vec2 uv = vec2(UV.x, 1.0 - UV.y) - vec2(0.5);
-	float cs = cos(design.g), sn = sin(design.g);
+	float cs = v_anim.x, sn = v_anim.y;
 	vec2 p = mat2(vec2(cs, -sn), vec2(sn, cs)) * uv;
 	int g = int(design.r + 0.5);
 	float hull = 1.0;
 	float detail = 1.0;
 	float core = 1.0;
-	float pulse = 0.88 + 0.12 * sin(TIME * 3.0 + design.b * 6.2832);
+	float pulse = v_anim.z;
 
 	if (g == 0) { // daemon: split mandibles around an exposed processor
 		hull = min(diamond(p, 0.36), box(vec2(abs(p.x) - 0.25, p.y - 0.12), vec2(0.07, 0.18)));
@@ -125,9 +135,11 @@ void fragment() {
 	float aa = max(fwidth(hull), 0.006);
 	float alpha = 1.0 - smoothstep(-aa, aa, hull);
 	// A compact contact shadow fits inside the same quad as the body.
-	float shadow = (1.0 - smoothstep(0.55, 1.0,
-		length((uv - vec2(0.025, 0.19)) / vec2(0.38, 0.18)))) * 0.48;
-	if (g == 14 || g == 15 || g == 16) { shadow = 0.0; }
+	float shadow = 0.0;
+	if (g != 14 && g != 15 && g != 16) {
+		shadow = (1.0 - smoothstep(0.55, 1.0,
+			length((uv - vec2(0.025, 0.19)) / vec2(0.38, 0.18)))) * 0.48;
+	}
 	if (max(alpha, shadow) < 0.01) { discard; }
 	float edge = 1.0 - smoothstep(0.012, 0.04 + aa, abs(hull));
 	float engraving = 1.0 - smoothstep(0.008, 0.019 + aa, abs(detail));
@@ -166,7 +178,7 @@ void fragment() {
 		// The exposed core heats up as armor fails. A slow, shallow pulse at
 		// critical health reads as an unstable reactor without flashing the body.
 		float stress = 1.0 - health;
-		float heartbeat = 0.88 + 0.12 * sin(TIME * 4.0 + design.b * 6.2832);
+		float heartbeat = v_anim.w;
 		vec3 reactor = mix(mix(tint, vec3(1.8), 0.55), vec3(2.0, 0.48, 0.16), stress);
 		col = mix(col, reactor * mix(1.0, heartbeat, stress), light);
 	}

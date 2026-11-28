@@ -71,10 +71,15 @@ static func parse_manifest(raw: String, platform: String) -> Dictionary:
 	# that still names the old one.
 	var version = entry.get("version", "")
 	if typeof(version) != TYPE_STRING or version.length() > VERSION_MAX \
-			or (version as String).is_empty():
+			or (version as String).is_empty() or (version as String).contains(".."):
 		return {}
+	for c in (version as String):
+		if not ((c >= "0" and c <= "9") or (c >= "a" and c <= "z") \
+				or (c >= "A" and c <= "Z") or c == "." or c == "-" or c == "+"):
+			return {}
 	var url = entry.get("url", "")
-	if typeof(url) != TYPE_STRING or url.length() > URL_MAX:
+	if typeof(url) != TYPE_STRING or url.length() > URL_MAX \
+			or not (url as String).begins_with("https://"):
 		return {}
 	var sha = entry.get("sha256", "")
 	if typeof(sha) != TYPE_STRING or sha.length() != SHA256_LEN:

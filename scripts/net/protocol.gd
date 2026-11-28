@@ -106,8 +106,15 @@ static func valid_tick(kind: int, tick: int, context: Dictionary) -> bool:
 	var boundary := int(context.get("boundary", -1))
 	match kind:
 		Message.INPUT, Message.RELAY:
-			var lo := boundary + 1 if boundary >= 0 else executed
-			return tick >= lo and tick < lo + Lockstep.RING
+			if boundary >= 0:
+				if bool(context.get("reconnecting", false)):
+					return tick >= boundary + 1 and tick < boundary + 1 + Lockstep.RING
+				# A live peer still needs [executed, boundary] to advance to the
+				# boundary and feed the host's snapshot window, while also
+				# accepting (boundary, boundary + RING) for post-restore hold.
+				var lo := mini(executed, boundary + 1)
+				return tick >= lo and tick < boundary + 1 + Lockstep.RING
+			return tick >= executed and tick < executed + Lockstep.RING
 		Message.CHECKSUM:
 			return tick >= executed - Lockstep.RING and tick < executed + Lockstep.RING
 		Message.RESYNC, Message.END_CHECK:
@@ -305,10 +312,6 @@ static func decode_control(kind: int, tick: int, body: PackedByteArray) -> Dicti
 	out["kind"] = kind
 	out["tick"] = tick
 	return out
-
-static func is_control(kind: int) -> bool:
-	return kind != Message.INPUT and kind != Message.RELAY \
-		and kind != Message.CHECKSUM and kind != Message.SNAPSHOT
 
 static func _num(v) -> float:
 	if typeof(v) != TYPE_FLOAT and typeof(v) != TYPE_INT:

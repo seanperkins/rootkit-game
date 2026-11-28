@@ -222,9 +222,11 @@ func _rebuild_blocks() -> void:
 
 # ------------------------------------------------------------------ lookup ---
 
+const INV_CELL := 1.0 / CELL
+
 func cell_xy(p: Vector2) -> Vector2i:
-	return Vector2i(int(floor((p.x - origin.x) / CELL)),
-		int(floor((p.y - origin.y) / CELL)))
+	return Vector2i(int(floor((p.x - origin.x) * INV_CELL)),
+		int(floor((p.y - origin.y) * INV_CELL)))
 
 func in_bounds(c: Vector2i) -> bool:
 	return c.x >= 0 and c.y >= 0 and c.x < w and c.y < h
@@ -232,10 +234,11 @@ func in_bounds(c: Vector2i) -> bool:
 ## -1 when the point is outside the grid, so callers can tell "no cell" from
 ## "cell zero" without a second bounds call.
 func cell_index(p: Vector2) -> int:
-	var c := cell_xy(p)
-	if not in_bounds(c):
+	var cx := int(floor((p.x - origin.x) * INV_CELL))
+	var cy := int(floor((p.y - origin.y) * INV_CELL))
+	if cx < 0 or cy < 0 or cx >= w or cy >= h:
 		return -1
-	return c.y * w + c.x
+	return cy * w + cx
 
 ## An arena's own cells: position is its first cell, end is one PAST its last.
 ##
@@ -260,13 +263,15 @@ func _cells_of(r: Rect2) -> Rect2i:
 ## every enemy step and every projectile step, and _blocks holds at most two
 ## rects, so the call would cost more than the loop it saves.
 func is_solid(p: Vector2) -> bool:
-	for i in _blocks.size():
-		if _blocks[i].has_point(p):
-			return true
-	var i2 := cell_index(p)
-	if i2 < 0:
+	if not _blocks.is_empty():
+		for i in _blocks.size():
+			if _blocks[i].has_point(p):
+				return true
+	var cx := int(floor((p.x - origin.x) * INV_CELL))
+	var cy := int(floor((p.y - origin.y) * INV_CELL))
+	if cx < 0 or cy < 0 or cx >= w or cy >= h:
 		return false
-	return solid[i2] != 0
+	return solid[cy * w + cx] != 0
 
 ## A CLOSED gate still has to stop you.
 ##
@@ -417,10 +422,21 @@ func _place_spires() -> void:
 					solid[i] = 0
 					zone[i] = 0
 	# Merge equal cell spans vertically, preserving exact zone semantics.
-	rects.clear()
-	zone_rect.fill(-1)
+	_rebuild_rects_from_cells(arena_cells(0), true)
 	var bounds := arena_cells(0)
-	for kind in 4:
+	var reached := _reach(cell_index(spawner_pos(0, 0)), bounds)
+	for point in spire_points:
+		if reached[cell_index(point)] == 0 or not spawn_is_safe(point, 12.0, 0):
+			generation_error = "Sentinel capture point is not safe and connected"
+
+## Rebuild merged rectangles from the authoritative cell grids (`solid`, and
+## optionally `zone` + `zone_rect`) over `bounds`.
+func _rebuild_rects_from_cells(bounds: Rect2i, include_zones: bool) -> void:
+	rects.clear()
+	if include_zones:
+		zone_rect.fill(-1)
+	var kind_limit := 4 if include_zones else 1
+	for kind in kind_limit:
 		var spans := {}
 		for y in range(bounds.position.y, bounds.end.y):
 			var next_spans := {}
@@ -445,10 +461,6 @@ func _place_spires() -> void:
 					for xx in range(start, x): zone_rect[y * w + xx] = ri
 				next_spans[key] = ri
 			spans = next_spans
-	var reached := _reach(cell_index(spawner_pos(0, 0)), bounds)
-	for point in spire_points:
-		if reached[cell_index(point)] == 0 or not spawn_is_safe(point, 12.0, 0):
-			generation_error = "Sentinel capture point is not safe and connected"
 
 func _clear_cells(c: Rect2i) -> void:
 	for y in range(c.position.y, c.end.y):
@@ -650,23 +662,42 @@ func _fill_unreachable(player_start: Vector2) -> void:
 func _reach(start: int, bounds := Rect2i()) -> PackedByteArray:
 	var seen := PackedByteArray()
 	seen.resize(w * h)
-	var limited := bounds.size.x > 0
-	var stack := PackedInt32Array([start])
-	while stack.size() > 0:
-		var i := stack[stack.size() - 1]
-		stack.remove_at(stack.size() - 1)
-		if seen[i] != 0 or solid[i] != 0:
-			continue
+	if start < 0 or start >= w * h or solid[start] != 0:
+		return seen
+	var min_x := bounds.position.x if bounds.size.x > 0 else 0
+	var max_x := bounds.end.x if bounds.size.x > 0 else w
+	var min_y := bounds.position.y if bounds.size.x > 0 else 0
+	var max_y := bounds.end.y if bounds.size.x > 0 else h
+	var sx := start % w
+	var sy := start / w
+	if sx < min_x or sx >= max_x or sy < min_y or sy >= max_y:
+		return seen
+	var stack := PackedInt32Array()
+	stack.resize(w * h)
+	stack[0] = start
+	seen[start] = 1
+	var top := 1
+	while top > 0:
+		top -= 1
+		var i := stack[top]
 		var x := i % w
 		var y := i / w
-		if limited and (x < bounds.position.x or x >= bounds.end.x
-				or y < bounds.position.y or y >= bounds.end.y):
-			continue
-		seen[i] = 1
-		if x > 0: stack.append(i - 1)
-		if x < w - 1: stack.append(i + 1)
-		if y > 0: stack.append(i - w)
-		if y < h - 1: stack.append(i + w)
+		if x > min_x:
+			var nb := i - 1
+			if seen[nb] == 0 and solid[nb] == 0:
+				seen[nb] = 1; stack[top] = nb; top += 1
+		if x + 1 < max_x:
+			var nb := i + 1
+			if seen[nb] == 0 and solid[nb] == 0:
+				seen[nb] = 1; stack[top] = nb; top += 1
+		if y > min_y:
+			var nb := i - w
+			if seen[nb] == 0 and solid[nb] == 0:
+				seen[nb] = 1; stack[top] = nb; top += 1
+		if y + 1 < max_y:
+			var nb := i + w
+			if seen[nb] == 0 and solid[nb] == 0:
+				seen[nb] = 1; stack[top] = nb; top += 1
 	return seen
 
 ## As a fraction of the ARENAS, not of the grid. The grid spans the corridors
@@ -861,28 +892,46 @@ func build_distance_field() -> void:
 	if start < 0 or solid[start] != 0:
 		return
 	var c := Rect2i(0, 0, w, h) if room_unlocked else arena_cells(current)
-	# A queue with a read head rather than pop_front on an Array: pop_front is
-	# O(n) and this walks thirty thousand cells.
-	var queue := PackedInt32Array([start])
+	var queue := PackedInt32Array()
+	queue.resize(w * h)
+	queue[0] = start
 	var head := 0
+	var tail := 1
+	var min_x := c.position.x
+	var max_x := c.end.x - 1
+	var min_y := c.position.y
+	var max_y := c.end.y - 1
 	dist_from_gate[start] = 0
-	while head < queue.size():
+	while head < tail:
 		var i := queue[head]
 		head += 1
 		var d := dist_from_gate[i] + 1
 		var x := i % w
 		var y := i / w
-		for nb in [
-				(i - 1) if x > c.position.x else -1,
-				(i + 1) if x < c.end.x - 1 else -1,
-				(i - w) if y > c.position.y else -1,
-				(i + w) if y < c.end.y - 1 else -1]:
-			if nb < 0 or solid[nb] != 0 or dist_from_gate[nb] >= 0:
-				continue
-			dist_from_gate[nb] = d
-			if d > max_dist:
-				max_dist = d
-			queue.append(nb)
+		if x > min_x:
+			var nb := i - 1
+			if solid[nb] == 0 and dist_from_gate[nb] < 0:
+				dist_from_gate[nb] = d
+				if d > max_dist: max_dist = d
+				queue[tail] = nb; tail += 1
+		if x < max_x:
+			var nb := i + 1
+			if solid[nb] == 0 and dist_from_gate[nb] < 0:
+				dist_from_gate[nb] = d
+				if d > max_dist: max_dist = d
+				queue[tail] = nb; tail += 1
+		if y > min_y:
+			var nb := i - w
+			if solid[nb] == 0 and dist_from_gate[nb] < 0:
+				dist_from_gate[nb] = d
+				if d > max_dist: max_dist = d
+				queue[tail] = nb; tail += 1
+		if y < max_y:
+			var nb := i + w
+			if solid[nb] == 0 and dist_from_gate[nb] < 0:
+				dist_from_gate[nb] = d
+				if d > max_dist: max_dist = d
+				queue[tail] = nb; tail += 1
 	_build_collapse_order()
 
 ## Arena cells by distance, farthest first. A counting sort on distance: O(n),
@@ -1015,16 +1064,28 @@ func route_from(p: Vector2, limit: int = 400) -> PackedInt32Array:
 		var x := i % w
 		var y := i / w
 		var best := -1
-		for nb in [
-				(i - 1) if x > 0 else -1,
-				(i + 1) if x < w - 1 else -1,
-				(i - w) if y > 0 else -1,
-				(i + w) if y < h - 1 else -1]:
-			if nb < 0 or dist_from_gate[nb] < 0:
-				continue
-			if best < 0 or dist_from_gate[nb] < dist_from_gate[best]:
-				best = nb
-		if best < 0 or dist_from_gate[best] >= dist_from_gate[i]:
+		var best_d := 0
+		if x > 0:
+			var nb := i - 1
+			var nd := dist_from_gate[nb]
+			if nd >= 0 and (best < 0 or nd < best_d):
+				best = nb; best_d = nd
+		if x < w - 1:
+			var nb := i + 1
+			var nd := dist_from_gate[nb]
+			if nd >= 0 and (best < 0 or nd < best_d):
+				best = nb; best_d = nd
+		if y > 0:
+			var nb := i - w
+			var nd := dist_from_gate[nb]
+			if nd >= 0 and (best < 0 or nd < best_d):
+				best = nb; best_d = nd
+		if y < h - 1:
+			var nb := i + w
+			var nd := dist_from_gate[nb]
+			if nd >= 0 and (best < 0 or nd < best_d):
+				best = nb; best_d = nd
+		if best < 0 or best_d >= dist_from_gate[i]:
 			break
 		i = best
 		out.append(i)
@@ -1299,24 +1360,51 @@ func unlock_room() -> void:
 	_clear_cells(_cells_of(room_link))
 
 
+func _try_place_hot_panel(x: int, y: int, made: int, placed: Array[Rect2]) -> bool:
+	var r := Rect2(origin + Vector2(x, y) * CELL, Vector2(5, 5) * CELL)
+	for p in _spawners[0]:
+		if r.grow(WALL_MARGIN).has_point(p):
+			return false
+	if has_gate() and r.grow(160).has_point(gate().pos):
+		return false
+	for prev in placed:
+		if prev.grow(CELL * 4.0).intersects(r):
+			return false
+	for yy in range(y, y + 5):
+		for xx in range(x, x + 5):
+			if solid[yy * w + xx] != 0 or zone[yy * w + xx] != 0:
+				return false
+	paint_zone(r, [Kind.HAZARD, Kind.SLOW, Kind.CORRUPTION][made % 3])
+	placed.append(r)
+	return true
+
 func _apply_route_layout() -> void:
 	if layout_id == VariantLayout.HOT:
 		var c := arena_cells(0)
 		var made := 0
-		for y in range(c.position.y + 12, c.end.y - 12, 9):
-			for x in range(c.position.x + 12, c.end.x - 12, 9):
-				if made == 12: break
-				var r := Rect2(origin + Vector2(x, y) * CELL, Vector2(5, 5) * CELL)
-				var safe := true
-				for p in _spawners[0]:
-					if r.grow(WALL_MARGIN).has_point(p): safe = false
-				if has_gate() and r.grow(160).has_point(gate().pos): safe = false
-				for yy in range(y, y + 5):
-					for xx in range(x, x + 5):
-						if solid[yy * w + xx] != 0 or zone[yy * w + xx] != 0: safe = false
-				if safe:
-					paint_zone(r, [Kind.HAZARD, Kind.SLOW, Kind.CORRUPTION][made % 3])
-					made += 1
+		var placed: Array[Rect2] = []
+		var rng := RandomNumberGenerator.new()
+		rng.seed = int(subnet_number) * 7919 + int(origin.x) * 31 + int(origin.y) * 17 + 1337
+		var min_x := c.position.x + 12
+		var max_x := c.end.x - 17
+		var min_y := c.position.y + 12
+		var max_y := c.end.y - 17
+		# Scatter the 12 panels deterministically across the playable arena
+		# instead of packing all 12 onto the northernmost scan row.
+		for _attempt in 600:
+			if made == 12:
+				break
+			var x := rng.randi_range(min_x, max_x)
+			var y := rng.randi_range(min_y, max_y)
+			if _try_place_hot_panel(x, y, made, placed):
+				made += 1
+		if made < 12:
+			for y in range(c.position.y + 12, c.end.y - 12, 9):
+				for x in range(c.position.x + 12, c.end.x - 12, 9):
+					if made == 12:
+						break
+					if _try_place_hot_panel(x, y, made, placed):
+						made += 1
 		if made != 12: generation_error = "HOT could not reserve twelve additional panels"
 	elif layout_id == VariantLayout.COMPACT:
 		var c := arena_cells(0)
@@ -1333,29 +1421,11 @@ func _apply_route_layout() -> void:
 			for x in range(c.position.x, c.end.x):
 				if seen[y * w + x] == 0: solid[y * w + x] = 1
 		# Build exact merged wall rectangles; drawing and collision share cells.
-		var zones := rects.filter(func(row): return row[1] != Kind.WALL)
-		rects = []
-		var spans := {}
-		for y in range(c.position.y, c.end.y):
-			var next_spans := {}
-			var x := c.position.x
-			while x < c.end.x:
-				if solid[y * w + x] == 0:
-					x += 1
-					continue
-				var start := x
-				while x < c.end.x and solid[y * w + x] != 0: x += 1
-				var key := Vector2i(start, x)
-				var ri: int = spans.get(key, -1)
-				if ri >= 0: rects[ri][0].size.y += CELL
-				else:
-					ri = rects.size()
-					rects.append([Rect2(origin + Vector2(start, y) * CELL, Vector2(x - start, 1) * CELL), Kind.WALL])
-				next_spans[key] = ri
-			spans = next_spans
+		var comp_zones := rects.filter(func(row): return row[1] != Kind.WALL)
+		_rebuild_rects_from_cells(c, false)
 		zone.fill(0)
 		zone_rect.fill(-1)
-		for row in zones: paint_zone(row[0], row[1])
+		for row in comp_zones: paint_zone(row[0], row[1])
 	# Reserve an approach at the room's concealed bulkhead before play. No
 	# existing wall/zone indices need to change when the chamber is revealed.
 	_reserve_pad(Rect2(Vector2(arena().end.x - 256, -128), Vector2(256, 256)), arena_cells(0))

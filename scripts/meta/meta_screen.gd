@@ -118,7 +118,7 @@ func _ready() -> void:
 		# the background check.
 		if updater != null and not updater.available.is_empty():
 			_on_update_ready(updater.available)
-		else:
+		elif updater != null:
 			updater.begin_check()
 
 	_refresh()
@@ -491,9 +491,11 @@ func _move_to_applications() -> void:
 		_update_status.text = "could not find the app bundle to move"
 		return
 	var src := exe.substr(0, idx + "ROOTKIT.app".length())
-	var cmd := "ditto \"%s\" \"/Applications/ROOTKIT.app\" && rm -rf \"%s\"" % [src, src]
+	var qsrc := "'" + src.replace("'", "'\\''") + "'"
+	var cmd := "rm -rf '/Applications/ROOTKIT.app' && ditto %s '/Applications/ROOTKIT.app' && xattr -dr com.apple.quarantine '/Applications/ROOTKIT.app'" % qsrc
+	var as_cmd := cmd.replace("\\", "\\\\").replace("\"", "\\\"")
 	var ok := OS.execute("osascript", ["-e",
-		"do shell script \"%s\" with administrator privileges" % cmd.replace("\"", "\\\"")])
+		"do shell script \"%s\" with administrator privileges" % as_cmd])
 	_update_status.text = "now quit and relaunch ROOTKIT from /Applications" if ok == 0 \
 		else "could not move it — drag ROOTKIT.app into /Applications and relaunch"
 
@@ -502,6 +504,8 @@ func _on_update_ready(info: Dictionary) -> void:
 	_update_body.text = "a new version of ROOTKIT is available - v%s (you are on v%s)" \
 		% [str(info.get("version", "?")), _build_display()]
 	_update_status.text = ""
+	_update_now_btn.disabled = false
+	_update_quit_btn.disabled = false
 	_update_move_btn.visible = Updater.translocated()
 	_update_now_btn.visible = not _update_move_btn.visible
 	_update_quit_btn.visible = not _update_move_btn.visible
@@ -513,6 +517,8 @@ func _on_update_state(text: String) -> void:
 	_update_modal.visible = true
 
 func _on_update_failed(reason: String) -> void:
+	_update_now_btn.disabled = false
+	_update_quit_btn.disabled = false
 	# A background check failing (offline, blocked CDN) is normal and common;
 	# only failures on a path the player clicked deserve the modal.
 	if not Updater.user_requested:
@@ -707,10 +713,11 @@ func _handle(kind: int, body: Dictionary, peer: int) -> void:
 				# link — the joiner's client shows the reason in the lobby.
 				_transport.send_control(Protocol.Message.REFUSED, 0,
 					{"reason": "build", "build": _build()}, peer)
-				_transport.peer.disconnect_peer(peer)
+				_transport.poll()
+				_transport.drop_peer(peer)
 				return
 			if slot < 0:
-				_transport.peer.disconnect_peer(peer)
+				_transport.drop_peer(peer)
 				return
 			_transport.bind_peer(peer, slot)
 			_transport.send_control(Protocol.Message.WELCOME, 0,
@@ -718,7 +725,7 @@ func _handle(kind: int, body: Dictionary, peer: int) -> void:
 			_broadcast_welcome(peer)
 			_refresh_players()
 		Protocol.Message.WELCOME:
-			if _session.role != NetworkSession.Role.CLIENT:
+			if _session.role != NetworkSession.Role.CLIENT or peer != Transport.HOST_PEER:
 				return
 			if _session.apply_welcome(body):
 				_link_status.text = "in the lobby as slot %d — waiting for the host to start" \
@@ -729,7 +736,7 @@ func _handle(kind: int, body: Dictionary, peer: int) -> void:
 				_link_status.text = "the host is running v%s — you are on v%s; update to play together" \
 					% [str(body.get("descriptor", {}).get("version", "?")), _build()]
 		Protocol.Message.START:
-			if _session.role != NetworkSession.Role.CLIENT:
+			if _session.role != NetworkSession.Role.CLIENT or peer != Transport.HOST_PEER:
 				return
 			if _session.apply_start(body):
 				_launch_session()
@@ -738,11 +745,11 @@ func _handle(kind: int, body: Dictionary, peer: int) -> void:
 		Protocol.Message.LEAVE:
 			if _session.role == NetworkSession.Role.HOST:
 				_session.remove_peer(peer)
-				_transport.peer.disconnect_peer(peer)
+				_transport.drop_peer(peer)
 				_broadcast_welcome(-1)
 				_refresh_players()
 		Protocol.Message.REFUSED:
-			if _session.role != NetworkSession.Role.CLIENT:
+			if _session.role != NetworkSession.Role.CLIENT or peer != Transport.HOST_PEER:
 				return
 			if str(body.get("reason", "")) != "build":
 				return

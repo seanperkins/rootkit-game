@@ -101,9 +101,9 @@ func _poll_discovery() -> void:
 		if str(op.get("op", "")) != "discover":
 			continue
 		var token := str(op.get("token", ""))
-		var target := int(op.get("target", -1))
+		var target := RelayRooms.int_field(op, "target", -1)
 		var local_host := str(op.get("local_host", ""))
-		var local_port := int(op.get("local_port", 0))
+		var local_port := RelayRooms.int_field(op, "local_port", 0)
 		_perform(rooms.register_reflexive(token, target, host, port, local_host, local_port))
 
 func _perform(actions: Array) -> void:

@@ -272,6 +272,8 @@ func admit(hello: Dictionary, peer: int) -> int:
 			return -1
 		peer_slots[peer] = want
 		return want
+	if peer_slots.has(peer):
+		return int(peer_slots[peer])
 	var slot := free_slot()
 	if slot < 0:
 		return -1

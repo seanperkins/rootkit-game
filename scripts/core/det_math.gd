@@ -178,9 +178,19 @@ static func _kernel_cos(x: float) -> float:
 
 # ------------------------------------------------------------------ rotate ---
 
-## Rotate `v` by `a`. One reduction, then a complex multiply.
+## Rotate `v` by `a`. One Cody-Waite reduction, then a complex multiply.
 static func rotate(v: Vector2, a: float) -> Vector2:
-	return rotate_sc(v, dsin(a), dcos(a))
+	var n := floorf(a * TWO_OVER_PI + 0.5)
+	var r := a - n * PIO2_1
+	r = r - n * PIO2_2
+	r = r - n * PIO2_2T
+	var ks := _kernel_sin(r)
+	var kc := _kernel_cos(r)
+	match int(n - floorf(n * 0.25) * 4.0):
+		0: return rotate_sc(v, ks, kc)
+		1: return rotate_sc(v, kc, -ks)
+		2: return rotate_sc(v, -ks, -kc)
+		_: return rotate_sc(v, -kc, ks)
 
 ## Rotate by a PRECOMPUTED (sin, cos) pair. The homing steer's turn cap is a
 ## per-exploit constant, so its pair is computed once rather than per projectile

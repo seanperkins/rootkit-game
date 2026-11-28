@@ -72,11 +72,14 @@ func _run(delay: int = 0) -> Node2D:
 		"protocol": SessionRules.PROTOCOL, "session_id": 1, "seed": 20260830,
 		"delay": delay, "choice_timeout": 0, "roster": rows})
 	var r: Node2D = load("res://scenes/run.tscn").instantiate()
+	r.external_drive = true
 	r.configure_session(NetworkSession.create(desc, 0, NetworkSession.Role.HOST))
 	root.add_child(r)
 	await process_frame
-	r.set_physics_process(false)
 	r.input_override = Vector2.ZERO
+	# Step one deterministic tick so every fixture starts at tick == 0 with
+	# lockstep.executed == 1 regardless of wall-clock startup duration.
+	r._physics_process(DT)
 	return r
 
 func _done(r: Node2D, name: String) -> void:

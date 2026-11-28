@@ -25,6 +25,7 @@ const DX4 := [1, -1, 0, 0]
 const DY4 := [0, 0, 1, -1]
 
 var _dist: PackedInt32Array = PackedInt32Array()
+var _queue: PackedInt32Array = PackedInt32Array()
 ## Window origin, in cells.
 var _ox := 0
 var _oy := 0
@@ -43,54 +44,69 @@ func rebuild(terrain, at: Vector2) -> void:
 	_oy = c.y - RADIUS
 	if _dist.size() != SIDE * SIDE:
 		_dist.resize(SIDE * SIDE)
+	if _queue.size() != SIDE * SIDE:
+		_queue.resize(SIDE * SIDE)
 	_dist.fill(UNREACHED)
 
-	# The player's own cell may be solid — they can be pushed into geometry —
-	# so the flood seeds from it regardless of walkability, and only its
-	# NEIGHBOURS are filtered. Seeding nothing there would leave every boss
-	# without a gradient exactly when it matters.
-	# Hoisted: `voided` is empty until a collapse starts, and checking that per
-	# cell inside the flood is 2401 redundant property reads.
 	var voided: PackedByteArray = terrain.voided
+	var has_voided := not voided.is_empty()
+	var solid: PackedByteArray = terrain.solid
+	var tw: int = terrain.w
+	var th: int = terrain.h
 	var start := (c.y - _oy) * SIDE + (c.x - _ox)
 	_dist[start] = 0
-	var queue := PackedInt32Array()
-	queue.append(start)
+	_queue[0] = start
 	var head := 0
-	while head < queue.size():
-		var idx := queue[head]
+	var tail := 1
+	while head < tail:
+		var idx := _queue[head]
 		head += 1
 		var lx := idx % SIDE
 		var ly := idx / SIDE
 		var nd := _dist[idx] + 1
-		# Four-way. Eight-way would cut diagonal corners through walls that
-		# terrain.slide would then refuse, and a boss shoving at a corner it was
-		# told to walk through is the bug this class exists to remove.
-		for k in 4:
-			var nx: int = lx + DX4[k]
-			var ny: int = ly + DY4[k]
-			if nx < 0 or ny < 0 or nx >= SIDE or ny >= SIDE:
-				continue
-			var gx: int = nx + _ox
-			var gy: int = ny + _oy
-			if gx < 0 or gy < 0 or gx >= terrain.w or gy >= terrain.h:
-				continue
-			var ni := ny * SIDE + nx
-			if _dist[ni] <= nd:
-				continue
-			# The cell arrays, indexed directly. terrain.is_solid takes a WORLD
-			# point, converts it back to the cell we already have, and first
-			# walks every dynamic blocker — O(blocks) per cell, 2401 times per
-			# rebuild, which took the tick's p95 from 2.8ms to 6.9ms. Those
-			# blockers are transient props and have no business steering a boss
-			# across the arena anyway.
-			var ci: int = gy * terrain.w + gx
-			if terrain.solid[ci] != 0:
-				continue
-			if not voided.is_empty() and voided[ci] != 0:
-				continue
-			_dist[ni] = nd
-			queue.append(ni)
+		var gx0 := lx + _ox
+		var gy0 := ly + _oy
+		# Four-way, unrolled: zero temporary array allocations or Variant lookups.
+		if lx + 1 < SIDE:
+			var gx := gx0 + 1
+			if gx >= 0 and gy0 >= 0 and gx < tw and gy0 < th:
+				var ni := idx + 1
+				if _dist[ni] > nd:
+					var ci := gy0 * tw + gx
+					if solid[ci] == 0 and (not has_voided or voided[ci] == 0):
+						_dist[ni] = nd
+						_queue[tail] = ni
+						tail += 1
+		if lx - 1 >= 0:
+			var gx := gx0 - 1
+			if gx >= 0 and gy0 >= 0 and gx < tw and gy0 < th:
+				var ni := idx - 1
+				if _dist[ni] > nd:
+					var ci := gy0 * tw + gx
+					if solid[ci] == 0 and (not has_voided or voided[ci] == 0):
+						_dist[ni] = nd
+						_queue[tail] = ni
+						tail += 1
+		if ly + 1 < SIDE:
+			var gy := gy0 + 1
+			if gx0 >= 0 and gy >= 0 and gx0 < tw and gy < th:
+				var ni := idx + SIDE
+				if _dist[ni] > nd:
+					var ci := gy * tw + gx0
+					if solid[ci] == 0 and (not has_voided or voided[ci] == 0):
+						_dist[ni] = nd
+						_queue[tail] = ni
+						tail += 1
+		if ly - 1 >= 0:
+			var gy := gy0 - 1
+			if gx0 >= 0 and gy >= 0 and gx0 < tw and gy < th:
+				var ni := idx - SIDE
+				if _dist[ni] > nd:
+					var ci := gy * tw + gx0
+					if solid[ci] == 0 and (not has_voided or voided[ci] == 0):
+						_dist[ni] = nd
+						_queue[tail] = ni
+						tail += 1
 	_ready = true
 
 func _at(lx: int, ly: int) -> int:
@@ -116,8 +132,8 @@ func dir_at(terrain, p: Vector2) -> Vector2:
 	# Eight-way for the READ, four-way for the flood: the gradient is already
 	# guaranteed to run through open ground, so a diagonal step between two
 	# open cells is safe and looks far less like tile-following.
-	for dy in [-1, 0, 1]:
-		for dx in [-1, 0, 1]:
+	for dy in range(-1, 2):
+		for dx in range(-1, 2):
 			if dx == 0 and dy == 0:
 				continue
 			var d := _at(lx + dx, ly + dy)

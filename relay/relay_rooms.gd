@@ -14,6 +14,7 @@ const MAX_MEMBERS := 4
 ## and at 30 s this cut every host whose friend took longer than that to type
 ## the code. It read in the shell as "lost the relay", over and over.
 const CREATE_GRACE_MS := SessionRules.ROOM_IDLE_MS
+const IDLE_UNJOINED_MS := 60000
 ## Refusal reasons, as the wire carries them.
 const UNKNOWN := "unknown"
 const FULL := "full"
@@ -23,7 +24,7 @@ const BAD := "bad"
 var rooms: Dictionary = {}          # code -> {host, members: {id: peer}, created_ms, last_ms}
 var room_of_peer: Dictionary = {}   # peer -> code
 var member_of_peer: Dictionary = {} # peer -> member id
-var _connected: Dictionary = {}     # peer -> true
+var _connected: Dictionary = {}     # peer -> connect timestamp ms
 var token_peer: Dictionary = {}     # punch token -> relay peer id (reflexive discovery)
 var _rng := RandomNumberGenerator.new()
 var _crypto := Crypto.new()
@@ -36,8 +37,8 @@ func _init(rng_seed: int = -1) -> void:
 	else:
 		_rng.seed = rng_seed
 
-func connect_peer(peer: int, _now_ms: int) -> void:
-	_connected[peer] = true
+func connect_peer(peer: int, now_ms: int) -> void:
+	_connected[peer] = now_ms
 
 ## Still on the socket, as far as this side has been told.
 func is_connected_peer(peer: int) -> bool:
@@ -64,6 +65,8 @@ func disconnect_peer(peer: int) -> Array:
 	(room["members"] as Dictionary).erase(member)
 	if member == 1:
 		# The host is gone: every joiner is told and cut, and the room dies.
+		for tok in (room["tokens"] as Dictionary).keys():
+			token_peer.erase(tok)
 		for m in (room["members"] as Dictionary).keys():
 			var p := int(room["members"][m])
 			actions.append(["send", p, 0, MultiplayerPeer.TRANSFER_MODE_RELIABLE,
@@ -107,6 +110,9 @@ func handle(peer: int, channel: int, mode: int, bytes: PackedByteArray, now_ms: 
 				actions.append(["send", int(room["members"][m]), channel, mode, out])
 				forwarded += 1
 		return actions
+	if me != 1 and to != 1:
+		refused += 1
+		return _cut(peer)
 	if not (room["members"] as Dictionary).has(to):
 		return []           # a member that just left: silent
 	actions.append(["send", int(room["members"][to]), channel, mode, out])
@@ -115,14 +121,17 @@ func handle(peer: int, channel: int, mode: int, bytes: PackedByteArray, now_ms: 
 
 func expire(now_ms: int) -> Array:
 	var actions := []
+	for p in _connected.keys():
+		if not room_of_peer.has(p) and now_ms - int(_connected[p]) > IDLE_UNJOINED_MS:
+			_connected.erase(p)
+			actions.append(["drop", int(p)])
 	for code in rooms.keys():
 		var room: Dictionary = rooms[code]
 		var members: Dictionary = room["members"]
 		var idle := now_ms - int(room["last_ms"])
-		if members.size() <= 1 and int(room["last_ms"]) == int(room["created_ms"]) \
-				and idle > CREATE_GRACE_MS:
-			# A creator that never sent anything: cut it, which closes the room.
-			print("relay: room %s cut — its creator sent nothing for %d ms" % [code, idle])
+		if members.size() <= 1 and idle > CREATE_GRACE_MS:
+			# A lone host silent past the idle limit: cut it, which closes the room.
+			print("relay: room %s cut — lone host silent for %d ms" % [code, idle])
 			actions.append_array(_cut(int(room["host"])))
 		elif members.is_empty() and idle > SessionRules.ROOM_IDLE_MS:
 			rooms.erase(code)
@@ -134,6 +143,14 @@ func stats() -> Dictionary:
 		members += (rooms[code]["members"] as Dictionary).size()
 	return {"rooms": rooms.size(), "members": members, "forwarded": forwarded, "refused": refused}
 
+static func int_field(op: Dictionary, key: String, fallback: int) -> int:
+	var v = op.get(key, fallback)
+	if typeof(v) == TYPE_INT:
+		return int(v)
+	if typeof(v) == TYPE_FLOAT and is_finite(float(v)):
+		return int(v)
+	return fallback
+
 func _op(peer: int, op: Dictionary, now_ms: int) -> Array:
 	if op.is_empty():
 		refused += 1
@@ -141,7 +158,7 @@ func _op(peer: int, op: Dictionary, now_ms: int) -> Array:
 	var kind: String = str(op.get("op", ""))
 	match kind:
 		"create":
-			if room_of_peer.has(peer) or int(op.get("protocol", -1)) != SessionRules.RELAY_PROTOCOL:
+			if room_of_peer.has(peer) or int_field(op, "protocol", -1) != SessionRules.RELAY_PROTOCOL:
 				return _refuse(peer, BAD)
 			var code := _fresh_code()
 			rooms[code] = {"host": peer, "members": {1: peer}, "created_ms": now_ms,
@@ -154,7 +171,7 @@ func _op(peer: int, op: Dictionary, now_ms: int) -> Array:
 				RelayFrame.encode_op({"op": "room", "code": code, "member": 1,
 					"members": [1], "token": tok})]]
 		"join":
-			if room_of_peer.has(peer) or int(op.get("protocol", -1)) != SessionRules.RELAY_PROTOCOL:
+			if room_of_peer.has(peer) or int_field(op, "protocol", -1) != SessionRules.RELAY_PROTOCOL:
 				return _refuse(peer, BAD)
 			var code := RelayFrame.normalise_code(str(op.get("code", "")))
 			if not rooms.has(code):
@@ -183,14 +200,14 @@ func _op(peer: int, op: Dictionary, now_ms: int) -> Array:
 		"punched":
 			# Diagnostics only: a member reports a direct link to another.
 			if room_of_peer.has(peer):
-				print("relay: member %d reports a direct link to %d" % [int(member_of_peer[peer]), int(op.get("member", -1))])
+				print("relay: member %d reports a direct link to %d" % [int(member_of_peer[peer]), int_field(op, "member", -1)])
 			return []
 		"kick":
 			if not room_of_peer.has(peer) or int(member_of_peer[peer]) != 1:
 				refused += 1
 				return _cut(peer)
 			var room: Dictionary = rooms[room_of_peer[peer]]
-			var target := int(op.get("member", -1))
+			var target := int_field(op, "member", -1)
 			if target <= 1 or not (room["members"] as Dictionary).has(target):
 				return []
 			return _cut(int(room["members"][target]))

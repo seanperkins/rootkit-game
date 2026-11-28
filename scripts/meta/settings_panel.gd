@@ -84,6 +84,7 @@ func _ready() -> void:
 	back.pressed.connect(close)
 	col.add_child(back)
 	_refresh()
+	apply()
 
 func _label(t: String, size: int, c: Color) -> Label:
 	var l := Label.new()

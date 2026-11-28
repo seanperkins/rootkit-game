@@ -129,8 +129,6 @@ func drain_pass(pop: Population, thresholds: PackedFloat32Array,
 	# write index to 7200 + 7*1800 = 19800 into a 7200-element array — an
 	# out-of-bounds write aborting the drain mid-tick at max density.
 	hit_count = 0
-	execute_best.fill(0.0)
-	execute_by.fill(-1)
 	# Gated on a threshold actually being SET, not merely on the arrays being
 	# passed: run.gd sizes `execute` to resolved.size() (>= 1) and `max_hp` to
 	# MAX_ENEMIES, so a bare size check is true for every build in the game.
@@ -140,6 +138,9 @@ func drain_pass(pop: Population, thresholds: PackedFloat32Array,
 			executes = true
 			break
 	executes = executes and max_hp.size() > 0
+	if executes:
+		execute_best.fill(0.0)
+		execute_by.fill(-1)
 
 	# --- apply -------------------------------------------------------------
 	for e in count:

@@ -368,24 +368,44 @@ static func build(partial: Dictionary, variant: int = 0) -> AudioStreamWAV:
 	var data := PackedByteArray()
 	data.resize(n * 2)
 	var phase := 0.0
+	var f0: float = spec["f0"]
+	var f1: float = spec["f1"]
+	var wave: int = int(spec["wave"])
+	var nz: float = spec["noise"]
+	var gain: float = spec["gain"]
 	var vibrato_depth: float = spec["vibrato_depth"]
 	var vibrato_rate: float = spec["vibrato_rate"]
+	var inv_n := 1.0 / float(n)
+	var inv_sr := 1.0 / float(SAMPLE_RATE)
+	var const_pitch := f0 == f1 and vibrato_depth == 0.0
+	var const_tbl := PackedFloat32Array()
+	if const_pitch and (wave == Wave.SQUARE or wave == Wave.SAW):
+		const_tbl = _table(wave, _band_of(f0))
+	var table_scale := float(TABLE_SIZE) / TAU
 	for i in n:
-		var t := float(i) / float(n)
-		var freq: float = lerpf(spec["f0"], spec["f1"], t)
+		var freq: float = f0 if const_pitch else lerpf(f0, f1, float(i) * inv_n)
 		if vibrato_depth != 0.0:
-			freq *= 1.0 + vibrato_depth * sin(TAU * vibrato_rate * float(i) / SAMPLE_RATE)
-		phase += TAU * freq / SAMPLE_RATE
+			freq *= 1.0 + vibrato_depth * sin(TAU * vibrato_rate * float(i) * inv_sr)
+		phase += TAU * freq * inv_sr
 		var tone := 0.0
-		match int(spec["wave"]):
-			Wave.SINE:   tone = sin(phase)
-			Wave.SQUARE: tone = _sample_table(Wave.SQUARE, freq, phase)
-			Wave.SAW:    tone = _sample_table(Wave.SAW, freq, phase)
-			Wave.NOISE:  tone = rng.randf_range(-1.0, 1.0)
-		var nz: float = spec["noise"]
-		if nz > 0.0 and int(spec["wave"]) != Wave.NOISE:
+		match wave:
+			Wave.SINE:
+				tone = sin(phase)
+			Wave.SQUARE, Wave.SAW:
+				if const_pitch:
+					var x := fmod(phase, TAU) * table_scale
+					if x < 0.0:
+						x += float(TABLE_SIZE)
+					var i0 := int(x)
+					var i1 := (i0 + 1) % TABLE_SIZE
+					tone = lerpf(const_tbl[i0 % TABLE_SIZE], const_tbl[i1], x - float(i0))
+				else:
+					tone = _sample_table(wave, freq, phase)
+			Wave.NOISE:
+				tone = rng.randf_range(-1.0, 1.0)
+		if nz > 0.0 and wave != Wave.NOISE:
 			tone = lerpf(tone, rng.randf_range(-1.0, 1.0), nz)
-		var v := clampf(tone * env[i] * float(spec["gain"]), -1.0, 1.0)
+		var v := clampf(tone * env[i] * gain, -1.0, 1.0)
 		var s := int(v * AMPLITUDE)
 		# Little-endian 16-bit signed.
 		data[i * 2] = s & 0xFF

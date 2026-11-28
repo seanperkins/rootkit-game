@@ -252,6 +252,8 @@ func can_fuse(exploit_index: int, fused: Module) -> bool:
 	# ranking and the fused weapon becomes an early-game shortcut.
 	if not ex.is_fully_ranked():
 		return false
+	if holds(fused.id) >= 0:
+		return false
 	var lost := 1 if _fires_unconditionally(ex) else 0
 	var kept := 1 if fused.trigger_kind == Module.TriggerKind.INTERVAL else 0
 	return _auto_fire_count() - lost + kept >= 1

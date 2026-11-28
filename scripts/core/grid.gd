@@ -8,7 +8,6 @@ class_name Grid extends RefCounted
 ## Three bits, not two: four packed populations plus the player is five values,
 ## and a 2-bit tag has no encoding left for the player.
 
-const TAG_BITS := 3
 const TAG_SHIFT := 28
 const INDEX_MASK := (1 << TAG_SHIFT) - 1
 
@@ -18,8 +17,6 @@ enum Pop { ENEMY, PROJECTILE, BOTNET, SHARD, PLAYER, MAX }
 ## at the call site, is what keeps a 24 px steering query from wading through
 ## every shard in the cluster.
 const M_ENEMY := 1 << Pop.ENEMY
-const M_PROJECTILE := 1 << Pop.PROJECTILE
-const M_BOTNET := 1 << Pop.BOTNET
 const M_SHARD := 1 << Pop.SHARD
 const M_ALL := 0x7FFFFFFF
 
@@ -55,6 +52,7 @@ var _touched_n := 0
 var _items: PackedInt32Array        # tagged indices, bucketed
 var _item_pos: PackedVector2Array   # positions parallel to _items
 var _item_mask: PackedInt32Array    # 1 << population, parallel to _items
+var _item_cell: PackedInt32Array    # Pass-1 cell index cache, parallel to flat input order
 
 ## The grid is a WINDOW that follows the player, not a map-sized structure.
 ##
@@ -85,6 +83,7 @@ func _init(origin: Vector2, max_size: Vector2, p_cell_size: float,
 	_items.resize(capacity)
 	_item_pos.resize(capacity)
 	_item_mask.resize(capacity)
+	_item_cell.resize(capacity)
 	# Start with the whole maximum live; run.gd sizes it down to the party window
 	# every tick before rebuild.
 	set_window(Rect2(origin, max_size))
@@ -108,23 +107,6 @@ func set_window(world_rect: Rect2) -> void:
 ## not the preallocated maximum.
 func live_cell_count() -> int:
 	return _ncells
-
-## Re-centre a fixed-size window on a point. Snapped to the cell size so cell
-## boundaries do not slide under entities. Kept for callers that want the old
-## follow-the-player behaviour; the party window uses set_window directly.
-func set_centre(c: Vector2) -> void:
-	var half := Vector2(float(_cols), float(_rows)) * cell_size * 0.5
-	_origin = ((c - half) / cell_size).floor() * cell_size
-
-func in_window(p: Vector2) -> bool:
-	return p.x >= _origin.x and p.y >= _origin.y \
-		and p.x < _origin.x + float(_cols) * cell_size \
-		and p.y < _origin.y + float(_rows) * cell_size
-
-func _cell_index(p: Vector2) -> int:
-	var cx := clampi(int((p.x - _origin.x) / cell_size), 0, _cols - 1)
-	var cy := clampi(int((p.y - _origin.y) / cell_size), 0, _rows - 1)
-	return cy * _cols + cx
 
 ## pos_arrays[p] is the position array for population p; counts[p] is its live
 ## count. Population index IS the tag, so the caller passes them in Pop order.
@@ -160,24 +142,49 @@ func rebuild(pos_arrays: Array, counts: PackedInt32Array,
 	var last_col := _cols - 1
 	var last_row := _rows - 1
 
-	# Pass 1 — count per cell, noting each cell the first time it is hit.
+	# Pass 1 — count per cell, caching each entity's cell index for Pass 2.
+	var flat := 0
 	for p in npops:
 		var pa: PackedVector2Array = pos_arrays[p]
-		var sk = skips[p] if p < skips.size() else null
+		var has_skip := p < skips.size() and skips[p] != null
 		var n := counts[p]
-		for i in n:
-			if sk != null and sk[i] != 0:
-				continue
-			var q := pa[i]
-			var rx := q.x - ox
-			var ry := q.y - oy
-			if rx < 0.0 or ry < 0.0 or rx >= span_x or ry >= span_y:
-				continue
-			var c := mini(int(ry * inv), last_row) * cols + mini(int(rx * inv), last_col)
-			if _cell_count[c] == 0:
-				_touched[_touched_n] = c
-				_touched_n += 1
-			_cell_count[c] += 1
+		if has_skip:
+			var sk: PackedByteArray = skips[p]
+			for i in n:
+				if sk[i] != 0:
+					_item_cell[flat] = -1
+					flat += 1
+					continue
+				var q := pa[i]
+				var rx := q.x - ox
+				var ry := q.y - oy
+				if rx < 0.0 or ry < 0.0 or rx >= span_x or ry >= span_y:
+					_item_cell[flat] = -1
+					flat += 1
+					continue
+				var c := mini(int(ry * inv), last_row) * cols + mini(int(rx * inv), last_col)
+				_item_cell[flat] = c
+				flat += 1
+				if _cell_count[c] == 0:
+					_touched[_touched_n] = c
+					_touched_n += 1
+				_cell_count[c] += 1
+		else:
+			for i in n:
+				var q := pa[i]
+				var rx := q.x - ox
+				var ry := q.y - oy
+				if rx < 0.0 or ry < 0.0 or rx >= span_x or ry >= span_y:
+					_item_cell[flat] = -1
+					flat += 1
+					continue
+				var c := mini(int(ry * inv), last_row) * cols + mini(int(rx * inv), last_col)
+				_item_cell[flat] = c
+				flat += 1
+				if _cell_count[c] == 0:
+					_touched[_touched_n] = c
+					_touched_n += 1
+				_cell_count[c] += 1
 
 	# Prefix sum over the TOUCHED cells only. Ranges need only be disjoint, not
 	# ordered by cell index, so any consistent order over the non-empty cells
@@ -189,25 +196,21 @@ func rebuild(pos_arrays: Array, counts: PackedInt32Array,
 		_cursor[c] = acc
 		acc += _cell_count[c]
 
-	# Pass 2 — scatter.
+	# Pass 2 — scatter using cached Pass-1 cell indices.
+	flat = 0
 	for p in npops:
 		var pa: PackedVector2Array = pos_arrays[p]
 		var n := counts[p]
 		var tag := p << TAG_SHIFT
 		var m := 1 << p
-		var sk2 = skips[p] if p < skips.size() else null
 		for i in n:
-			if sk2 != null and sk2[i] != 0:
+			var c := _item_cell[flat]
+			flat += 1
+			if c < 0:
 				continue
-			var q := pa[i]
-			var rx := q.x - ox
-			var ry := q.y - oy
-			if rx < 0.0 or ry < 0.0 or rx >= span_x or ry >= span_y:
-				continue
-			var c := mini(int(ry * inv), last_row) * cols + mini(int(rx * inv), last_col)
 			var w := _cursor[c]
 			_items[w] = tag | i
-			_item_pos[w] = q
+			_item_pos[w] = pa[i]
 			_item_mask[w] = m
 			_cursor[c] = w + 1
 

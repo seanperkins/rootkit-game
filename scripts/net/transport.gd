@@ -46,6 +46,7 @@ class DirectLink extends RefCounted:
 	var key := ""
 	var conn: ENetConnection = null
 	var packet: ENetPacketPeer = null
+	var peers: Array[ENetPacketPeer] = []
 	var remote_host := ""
 	var remote_port := 0
 	var local_host := ""
@@ -247,6 +248,9 @@ func _on_peer_disconnected(id: int) -> void:
 		return
 	# Listeners first, while the binding still says which slot this was.
 	peer_left.emit(id)
+	_unbind_peer(id)
+
+func _unbind_peer(id: int) -> void:
 	if slot_of_peer.has(id):
 		ping_ms.erase(int(slot_of_peer[id]))
 		peer_of_slot.erase(int(slot_of_peer[id]))
@@ -277,6 +281,9 @@ func rejoin() -> Error:
 		return _rejoin_relay_now()
 	if _address == "":
 		return ERR_UNCONFIGURED
+	if _polling:
+		_rejoin_pending = true
+		return OK
 	close()
 	return join(_address, _port, session)
 
@@ -298,10 +305,7 @@ func drop_peer(id: int) -> void:
 				RelayFrame.encode_op({"op": "kick", "member": id}))
 	elif peer != null:
 		peer.disconnect_peer(id)
-	if slot_of_peer.has(id):
-		ping_ms.erase(int(slot_of_peer[id]))
-		peer_of_slot.erase(int(slot_of_peer[id]))
-		slot_of_peer.erase(id)
+	_unbind_peer(id)
 
 func connected() -> bool:
 	if peer == null or peer.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED:
@@ -327,7 +331,7 @@ func close() -> void:
 # ------------------------------------------------------------------ send ---
 
 func _put(target: int, channel: int, mode: int, bytes: PackedByteArray,
-		replayable: bool = false) -> void:
+		replayable: bool = false, allow_direct: bool = true) -> void:
 	if not relayed:
 		_put_raw(target, channel, mode, bytes)
 		return
@@ -338,29 +342,30 @@ func _put(target: int, channel: int, mode: int, bytes: PackedByteArray,
 		# client, the same shape flush_relay already uses.
 		if is_host:
 			for id in slot_of_peer.keys():
-				_put_member(int(id), channel, mode, bytes, replayable)
+				_put_member(int(id), channel, mode, bytes, replayable, allow_direct)
 		else:
-			_put_member(HOST_PEER, channel, mode, bytes, replayable)
+			_put_member(HOST_PEER, channel, mode, bytes, replayable, allow_direct)
 		return
-	_put_member(target, channel, mode, bytes, replayable)
+	_put_member(target, channel, mode, bytes, replayable, allow_direct)
 
 func _put_member(target: int, channel: int, mode: int,
-		bytes: PackedByteArray, replayable: bool) -> void:
-	var link: DirectLink = _links.get(target)
-	if link != null and link.direct and link.packet != null:
-		var flags := ENetPacketPeer.FLAG_RELIABLE \
-			if mode == MultiplayerPeer.TRANSFER_MODE_RELIABLE else 0
-		if link.packet.send(channel, bytes, flags) == OK:
-			direct_sent += 1
-			packets_out += 1
-			bytes_out += bytes.size()
-			if replayable:
-				_remember_direct(link, channel, mode, bytes)
-			return
-		# The current bytes have not been retained yet, so replay the preceding
-		# window and let this send fall through with the same bytes.
-		direct_fallbacks += 1
-		_destroy_link(target, true)
+		bytes: PackedByteArray, replayable: bool, allow_direct: bool = true) -> void:
+	if allow_direct:
+		var link: DirectLink = _links.get(target)
+		if link != null and link.direct and link.packet != null:
+			var flags := ENetPacketPeer.FLAG_RELIABLE \
+				if mode == MultiplayerPeer.TRANSFER_MODE_RELIABLE else 0
+			if link.packet.send(channel, bytes, flags) == OK:
+				direct_sent += 1
+				packets_out += 1
+				bytes_out += bytes.size()
+				if replayable:
+					_remember_direct(link, channel, mode, bytes)
+				return
+			# The current bytes have not been retained yet, so replay the preceding
+			# window and let this send fall through with the same bytes.
+			direct_fallbacks += 1
+			_destroy_link(target, true)
 	_put_raw(HOST_PEER, channel, mode, RelayFrame.route(target, bytes))
 
 func _put_raw(target: int, channel: int, mode: int, bytes: PackedByteArray) -> void:
@@ -423,7 +428,10 @@ func send_control(kind: int, tick: int, body: Dictionary, to: int = 0) -> void:
 		target = HOST_PEER
 	elif to == 0:
 		target = MultiplayerPeer.TARGET_PEER_BROADCAST
-	_put(target, CH_INPUT, MultiplayerPeer.TRANSFER_MODE_RELIABLE, bytes)
+	# Non-idempotent CONTROL and SNAPSHOT packets stay on the always-live relay
+	# path when relayed, preserving channel-0 control order and preventing loss
+	# during DirectLink failover.
+	_put(target, CH_INPUT, MultiplayerPeer.TRANSFER_MODE_RELIABLE, bytes, false, false)
 
 ## A snapshot to one peer, reliable on channel 1 so its fragments never queue
 ## ahead of channel 0's input.
@@ -431,7 +439,7 @@ func send_snapshot(to: int, tick: int, bytes: PackedByteArray) -> void:
 	if bytes.size() > SessionRules.SNAPSHOT_MAX:
 		return
 	_put(to, CH_SNAPSHOT, MultiplayerPeer.TRANSFER_MODE_RELIABLE,
-		Protocol.encode_snapshot(_session_id(), tick, bytes))
+		Protocol.encode_snapshot(_session_id(), tick, bytes), false, false)
 
 # --------------------------------------------------------------- receive ---
 
@@ -469,10 +477,14 @@ func poll() -> void:
 	_ping_step()
 	if _rejoin_pending:
 		_rejoin_pending = false
-		# The drain may have delivered the relay's "closed": then the room
-		# is gone and the rejoin the disconnect asked for has no target.
-		if relay_error != "closed":
-			_rejoin_relay_now()
+		if relayed:
+			# The drain may have delivered the relay's "closed": then the room
+			# is gone and the rejoin the disconnect asked for has no target.
+			if relay_error != "closed":
+				_rejoin_relay_now()
+		elif _address != "":
+			close()
+			join(_address, _port, session)
 
 ## One PING to every bound peer per PING_INTERVAL_MS, over the same channel 0
 ## path game records use. Never called while the link is down; never touches
@@ -535,19 +547,14 @@ func _relay_op(op: Dictionary) -> void:
 			var m2 := int(op.get("member", -1))
 			_destroy_link(m2)
 			peer_left.emit(m2)
-			if slot_of_peer.has(m2):
-				ping_ms.erase(int(slot_of_peer[m2]))
-				peer_of_slot.erase(int(slot_of_peer[m2]))
-				slot_of_peer.erase(m2)
+			_unbind_peer(m2)
 		"closed":
 			relay_error = "closed"
 			_room_up = false
 			_destroy_links()
 			ping_ms.clear()
 			peer_left.emit(HOST_PEER)
-			if slot_of_peer.has(HOST_PEER):
-				peer_of_slot.erase(int(slot_of_peer[HOST_PEER]))
-				slot_of_peer.erase(HOST_PEER)
+			_unbind_peer(HOST_PEER)
 		"refused":
 			relay_error = str(op.get("reason", "bad"))
 			_room_up = false
@@ -652,18 +659,30 @@ func _poll_punch() -> void:
 			var kind := int(event[0])
 			if kind == ENetConnection.EVENT_NONE:
 				break
-			if kind == ENetConnection.EVENT_ERROR \
-					or kind == ENetConnection.EVENT_DISCONNECT:
+			if kind == ENetConnection.EVENT_ERROR:
 				gone = true
 				break
 			var packet: ENetPacketPeer = event[1]
-			if kind == ENetConnection.EVENT_CONNECT:
-				link.packet = packet
-				packet.set_timeout(SessionRules.PEER_TIMEOUT_MS,
-					SessionRules.PEER_TIMEOUT_MS, SessionRules.PEER_TIMEOUT_MS)
-				if not _send_direct_op(link, "direct_hello"):
+			if kind == ENetConnection.EVENT_DISCONNECT:
+				link.peers.erase(packet)
+				if packet == link.packet or link.peers.is_empty():
+					if packet == link.packet:
+						link.packet = null
 					gone = true
 					break
+				continue
+			if kind == ENetConnection.EVENT_CONNECT:
+				if not link.peers.has(packet):
+					link.peers.append(packet)
+				if link.packet == null:
+					link.packet = packet
+				packet.set_timeout(SessionRules.PEER_TIMEOUT_MS,
+					SessionRules.PEER_TIMEOUT_MS, SessionRules.PEER_TIMEOUT_MS)
+				if not _send_direct_op(link, "direct_hello", packet):
+					link.peers.erase(packet)
+					if link.peers.is_empty():
+						gone = true
+						break
 			elif kind == ENetConnection.EVENT_RECEIVE:
 				_direct_packet(link, packet, int(event[3]))
 				if not _links.has(target):
@@ -674,12 +693,13 @@ func _poll_punch() -> void:
 		elif not link.direct and now >= link.deadline_ms:
 			_destroy_link(target)
 
-func _send_direct_op(link: DirectLink, kind: String) -> bool:
-	if link.packet == null:
+func _send_direct_op(link: DirectLink, kind: String, target_peer: ENetPacketPeer = null) -> bool:
+	var pp := target_peer if target_peer != null else link.packet
+	if pp == null:
 		return false
 	var bytes := RelayFrame.encode_op(
 		{"op": kind, "member": member, "key": link.key})
-	return link.packet.send(CH_INPUT, bytes, ENetPacketPeer.FLAG_RELIABLE) == OK
+	return pp.send(CH_INPUT, bytes, ENetPacketPeer.FLAG_RELIABLE) == OK
 
 func _direct_packet(link: DirectLink, packet: ENetPacketPeer,
 		channel: int) -> void:
@@ -693,9 +713,16 @@ func _direct_packet(link: DirectLink, packet: ENetPacketPeer,
 			return
 		if kind == "direct_hello":
 			link.inbound_ready = true
-			if not _send_direct_op(link, "direct_ack"):
+			if not link.direct:
+				link.packet = packet
+			if not _send_direct_op(link, "direct_ack", packet):
 				_destroy_link(link.target)
 		elif kind == "direct_ack":
+			link.packet = packet
+			for other in link.peers.duplicate():
+				if other != packet:
+					other.peer_disconnect_later()
+					link.peers.erase(other)
 			link.direct = true
 			if not link.reported:
 				link.reported = true
@@ -764,7 +791,8 @@ func _context() -> Dictionary:
 	return {"session_id": _session_id(),
 		"executed": ls.executed if ls != null else 0,
 		"delay": ls.delay if ls != null else 0,
-		"boundary": boundary}
+		"boundary": boundary,
+		"reconnecting": session.reconnecting if session != null else false}
 
 func _refuse(from: int) -> void:
 	malformed_total += 1
@@ -844,7 +872,8 @@ func _handle(from: int, channel: int, bytes: PackedByteArray) -> void:
 			if is_host and stored:
 				_relay_checksums.append([slot, tick, cs["hash"]])
 		Protocol.Message.SNAPSHOT:
-			if channel != CH_SNAPSHOT or body.size() > SessionRules.SNAPSHOT_MAX:
+			if channel != CH_SNAPSHOT or is_host or from != HOST_PEER \
+					or body.size() > SessionRules.SNAPSHOT_MAX:
 				_refuse(from)
 				return
 			snapshot_received.emit(tick, body)
@@ -886,6 +915,18 @@ func _handle(from: int, channel: int, bytes: PackedByteArray) -> void:
 			if t > 0 and now >= t and now - t < 60000:
 				ping_ms[int(slot_of_peer[from])] = now - t
 		_:
+			if kind in [Protocol.Message.WELCOME, Protocol.Message.START,
+					Protocol.Message.RESYNC, Protocol.Message.ABSENT,
+					Protocol.Message.PRESENT, Protocol.Message.END_CHECK,
+					Protocol.Message.END, Protocol.Message.REFUSED]:
+				if is_host or from != HOST_PEER:
+					_refuse(from)
+					return
+			elif kind in [Protocol.Message.HELLO, Protocol.Message.LEAVE,
+					Protocol.Message.END_CANDIDATE]:
+				if not is_host:
+					_refuse(from)
+					return
 			var ctl := Protocol.decode_control(kind, tick, body)
 			if ctl.is_empty():
 				_refuse(from)
@@ -925,8 +966,11 @@ func _accept_record(slot: int, tick: int, move: Vector2, card: int, target: int,
 
 func _input_stale(tick: int, ctx: Dictionary) -> bool:
 	var boundary_tick := int(ctx.get("boundary", -1))
-	var lo := boundary_tick + 1 if boundary_tick >= 0 \
-		else int(ctx.get("executed", 0))
+	var executed := int(ctx.get("executed", 0))
+	var lo := executed
+	if boundary_tick >= 0:
+		lo = boundary_tick + 1 if bool(ctx.get("reconnecting", false)) \
+			else mini(executed, boundary_tick + 1)
 	return tick < lo
 
 func _held_has(slot: int, tick: int) -> bool:

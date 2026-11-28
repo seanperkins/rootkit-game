@@ -12,6 +12,22 @@ var run: Node2D
 var _chrome: Control
 var _build_dock: HBoxContainer
 var _hud: Control
+var _lbl_status: Label
+var _lbl_health: Label
+var _lbl_centre: Label
+var _lbl_clock: Label
+var _lbl_alert: Label
+var _lbl_objective: Label
+var _lbl_fps: Label
+var _lbl_tally: Label
+var _lbl_build: Label
+var _lbl_version: Label
+var _dock_slots: Array = [] # [{panel, head, route, stats, inert_color}]
+var _last_hp_warn := -1
+var _last_clock_warn := -1
+var _last_fps_warn := -1
+var _last_tally_text := ""
+var _last_chrome_alert := false
 var _overlay: Control
 ## The card PanelContainers, so the SELECTED one can be lit. The card is the
 ## module; the row inside it is only where that module goes, so highlighting a
@@ -106,10 +122,12 @@ func _build() -> void:
 	status.name = "Status"
 	status.position = Vector2(30, 25)
 	_hud.add_child(status)
+	_lbl_status = status
 	var health := _mono(26)
 	health.name = "HealthValue"
 	health.position = Vector2(30, 43)
 	_hud.add_child(health)
+	_lbl_health = health
 
 	var centre := _mono(14)
 	centre.name = "Centre"
@@ -118,6 +136,7 @@ func _build() -> void:
 	centre.offset_top = 25
 	centre.offset_bottom = 45
 	_hud.add_child(centre)
+	_lbl_centre = centre
 	var clock := _mono(28)
 	clock.name = "Clock"
 	clock.set_anchors_preset(Control.PRESET_TOP_WIDE)
@@ -125,6 +144,7 @@ func _build() -> void:
 	clock.offset_top = 44
 	clock.offset_bottom = 82
 	_hud.add_child(clock)
+	_lbl_clock = clock
 	var alert := _mono(12)
 	alert.name = "Alert"
 	alert.set_anchors_preset(Control.PRESET_TOP_WIDE)
@@ -133,6 +153,7 @@ func _build() -> void:
 	alert.offset_bottom = 121
 	alert.add_theme_color_override("font_color", WARN)
 	_hud.add_child(alert)
+	_lbl_alert = alert
 
 	var objective_panel := PanelContainer.new()
 	objective_panel.position = Vector2(20, 160)
@@ -143,6 +164,7 @@ func _build() -> void:
 	objective_panel.name = "ObjectivePanel"
 	objective.custom_minimum_size = Vector2(290, 0)
 	objective_panel.add_child(objective)
+	_lbl_objective = objective
 
 	var fps := _mono(11)
 	fps.name = "Fps"
@@ -154,6 +176,7 @@ func _build() -> void:
 	fps.offset_bottom = -2
 	fps.add_theme_color_override("font_color", DIM)
 	_hud.add_child(fps)
+	_lbl_fps = fps
 
 	var tally := _mono(14)
 	tally.name = "Tally"
@@ -165,6 +188,7 @@ func _build() -> void:
 	tally.add_theme_color_override("font_color", DIM)
 	tally.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_hud.add_child(tally)
+	_lbl_tally = tally
 
 	# The network diagnostics panel. Its own small box so it stays readable
 	# over the arena; the tick rate it prints is the number a player reports.
@@ -199,6 +223,7 @@ func _build() -> void:
 	build.position = Vector2(18, -122)
 	build.add_theme_color_override("font_color", DIM)
 	_hud.add_child(build)
+	_lbl_build = build
 
 	_build_dock = HBoxContainer.new()
 	_build_dock.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
@@ -208,6 +233,7 @@ func _build() -> void:
 	_build_dock.offset_bottom = -25
 	_build_dock.add_theme_constant_override("separation", 8)
 	_hud.add_child(_build_dock)
+	_dock_slots.clear()
 	for i in Loadout.MAX_EXPLOITS:
 		var panel := PanelContainer.new()
 		panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -218,6 +244,7 @@ func _build() -> void:
 		var stack := VBoxContainer.new()
 		stack.add_theme_constant_override("separation", 3)
 		panel.add_child(stack)
+		var slot_ref := {"panel": panel, "inert_color": -1}
 		for field in ["Head", "Route", "Stats"]:
 			var label := _mono(16 if field == "Head" else 12)
 			label.name = field
@@ -225,6 +252,8 @@ func _build() -> void:
 			label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 			label.add_theme_color_override("font_color", FG if field == "Head" else DIM)
 			stack.add_child(label)
+			slot_ref[field] = label
+		_dock_slots.append(slot_ref)
 		_build_dock.add_child(panel)
 
 	var version := _mono(11)
@@ -236,6 +265,7 @@ func _build() -> void:
 	version.offset_bottom = -2
 	version.add_theme_color_override("font_color", DIM)
 	_hud.add_child(version)
+	_lbl_version = version
 
 	# The damage vignette. Screen space, because it is a fact about the player
 	# rather than about a place, and it fades rather than strobes.
@@ -411,7 +441,8 @@ func _refresh() -> void:
 					text += "\n" + ["Reward: rank upgrade + 75 salvage", "Reward: shield / pulse + 75 salvage", "Reward: rank upgrade / heal + 75 salvage"][run.subnet - 1]
 				else:
 					text += "\n" + ("ONLINE / stay nearby to link defenses" if run.subnet == 2 else "COMPLETE / rewards acquired")
-		_hud.get_node("ObjectivePanel/Objective").text = text
+		if _lbl_objective.text != text:
+			_lbl_objective.text = text
 	if run == null:
 		return
 	var t: float = run.time_left()
@@ -422,17 +453,23 @@ func _refresh() -> void:
 	# a memory-r10 player read "integrity 180/100".
 	var maxhp := int(run._eff_integrity(ls))
 
-	var status: Label = _hud.get_node("Status")
-	status.text = "integrity                 lvl %02d\n\n\narmor %.0f   def %.0f   shield %.0f\nXP %d / %d" % [
+	var status_text := "integrity                 lvl %02d\n\n\narmor %.0f   def %.0f   shield %.0f\nXP %d / %d" % [
 		run.level, run._eff_armor(ls), run._eff_defense(ls), run.player_shield[ls], run.xp, run.xp_needed]
-	_hud.get_node("HealthValue").text = "%d / %d" % [hp, maxhp]
-	_hud.get_node("HealthValue").add_theme_color_override("font_color",
-		WARN if float(hp) < float(maxhp) * 0.3 else FG)
-	# Proportional, not absolute. A fixed 30 fires at 16.7% on a 180 bar.
-	status.add_theme_color_override("font_color",
-		WARN if float(hp) < float(maxhp) * 0.3 else FG)
+	var chrome_dirty := false
+	if _lbl_status.text != status_text:
+		_lbl_status.text = status_text
+		chrome_dirty = true
+	var hp_text := "%d / %d" % [hp, maxhp]
+	if _lbl_health.text != hp_text:
+		_lbl_health.text = hp_text
+		chrome_dirty = true
+	var hp_warn := 1 if float(hp) < float(maxhp) * 0.3 else 0
+	if hp_warn != _last_hp_warn:
+		_last_hp_warn = hp_warn
+		var hp_col := WARN if hp_warn == 1 else FG
+		_lbl_health.add_theme_color_override("font_color", hp_col)
+		_lbl_status.add_theme_color_override("font_color", hp_col)
 
-	var centre: Label = _hud.get_node("Centre")
 	var banner := ""
 	# Name a live mini-boss — a set-piece the player does not notice arriving is
 	# not a set-piece. Gated on arrival: under §6 the entity exists for the
@@ -443,28 +480,46 @@ func _refresh() -> void:
 			banner = "%s ACTIVE" % String(
 				run.enemy_types[run.enemies.type_index[i]].id).to_upper()
 			break
-	if not run.boss_objective().is_empty(): banner = run.boss_objective()
+	var bo: String = run.boss_objective()
+	if not bo.is_empty():
+		banner = bo
 	if run.phase == run.Phase.CLEARED:
 		banner = "COLLAPSE // TELEPORTER %d/%d" % [run.teleporter_gathered(), run._live_slots().size()]
 	if run.transfer_ticks > 0:
 		banner = "TRANSFERRING // " + RouteTable.NAMES[run.route_selected]
 	elif run.terrain.room_unlocked and not run.room_claimed and run.phase == run.Phase.FIGHTING and not run.director.boss_spawned:
 		banner = "HIDDEN ARCHIVE REVEALED // EAST SERVICE PORT"
-	centre.text = "subnet %02d / %02d   //   %s" % [run.subnet,
+	var centre_text := "subnet %02d / %02d   //   %s" % [run.subnet,
 		SpawnDirector.CAMPAIGN_SUBNETS, ["EDGE", "MEMORY", "CORE"][clampi(run.subnet - 1, 0, 2)]]
+	if _lbl_centre.text != centre_text:
+		_lbl_centre.text = centre_text
 	var display_time: int = int(ceil(maxf(run.collapse_left, 0.0))) if run.phase == run.Phase.CLEARED else int(t)
-	_hud.get_node("Clock").text = "%02d:%02d" % [display_time / 60, display_time % 60]
-	_hud.get_node("Clock").add_theme_color_override("font_color", WARN if run.phase == run.Phase.CLEARED else FG)
-	_hud.get_node("Alert").text = banner
-	_chrome.alert = banner != ""
+	var clock_text := "%02d:%02d" % [display_time / 60, display_time % 60]
+	if _lbl_clock.text != clock_text:
+		_lbl_clock.text = clock_text
+	var clock_warn := 1 if run.phase == run.Phase.CLEARED else 0
+	if clock_warn != _last_clock_warn:
+		_last_clock_warn = clock_warn
+		_lbl_clock.add_theme_color_override("font_color", WARN if clock_warn == 1 else FG)
+	if _lbl_alert.text != banner:
+		_lbl_alert.text = banner
+	var alert_now := banner != ""
+	if alert_now != _last_chrome_alert:
+		_last_chrome_alert = alert_now
+		_chrome.alert = alert_now
+		chrome_dirty = true
 
 	# Display rate, not tick rate — the F1 net panel already reports the tick.
 	# Engine.get_frames_per_second() is averaged over the last second, so it
 	# does not flicker on a single long frame.
 	var fps := Engine.get_frames_per_second()
-	var fps_node: Label = _hud.get_node("Fps")
-	fps_node.text = "%d fps" % fps
-	fps_node.add_theme_color_override("font_color", DIM if fps >= 55 else WARN)
+	var fps_text := "%d fps" % fps
+	if _lbl_fps.text != fps_text:
+		_lbl_fps.text = fps_text
+	var fps_warn := 0 if fps >= 55 else 1
+	if fps_warn != _last_fps_warn:
+		_last_fps_warn = fps_warn
+		_lbl_fps.add_theme_color_override("font_color", DIM if fps_warn == 0 else WARN)
 
 	var tally := "RESOURCES / NETWORK\nsalvage %-7d botnet %d\nkills %-9d flips %d" % [
 		run.salvage, run.botnet.count, run.kills[ls], run.flips[ls]]
@@ -483,19 +538,28 @@ func _refresh() -> void:
 		tally += "\nreconnecting… (attempt %d of %d)" % [run._reconnect_attempts,
 			run.RECONNECT_ATTEMPTS]
 	tally += _teammate_strip(ls)
-	_hud.get_node("Tally").text = tally
-
-	_chrome.tally_height = maxf(86.0, 26.0 + _hud.get_node("Tally").get_minimum_size().y)
-	_net_panel.offset_top = 28.0 + _chrome.tally_height
-	_chrome.queue_redraw()
-	_hud.get_node("Build").text = "EXPLOIT BUS // %d / %d SLOTS" % [run.loadouts[ls].exploits.size(), Loadout.MAX_EXPLOITS]
+	if tally != _last_tally_text:
+		_last_tally_text = tally
+		_lbl_tally.text = tally
+		var new_h := maxf(86.0, 26.0 + _lbl_tally.get_minimum_size().y)
+		if not is_equal_approx(_chrome.tally_height, new_h):
+			_chrome.tally_height = new_h
+			_net_panel.offset_top = 28.0 + _chrome.tally_height
+			chrome_dirty = true
+	if chrome_dirty:
+		_chrome.queue_redraw()
+	var build_text := "EXPLOIT BUS // %d / %d SLOTS" % [run.loadouts[ls].exploits.size(), Loadout.MAX_EXPLOITS]
+	if _lbl_build.text != build_text:
+		_lbl_build.text = build_text
 	_refresh_build_dock()
 
 	# pending_update is set once at bind() and by the update_ready signal
 	# (see _bind_updater) — never polled here, so it cannot be clobbered
 	# between real frames or by a test driving it directly.
-	_hud.get_node("Version").text = "v%s%s" % [_version_string(),
+	var ver_text := "v%s%s" % [_version_string(),
 		"  [update available]" if pending_update else ""]
+	if _lbl_version.text != ver_text:
+		_lbl_version.text = ver_text
 
 	if _net_panel != null and _net_panel.visible:
 		_refresh_net()
@@ -670,30 +734,51 @@ func _refresh_build_dock() -> void:
 	var lo: Loadout = run.loadouts[ls]
 	var lines := _build_lines()
 	for i in Loadout.MAX_EXPLOITS:
-		var panel: PanelContainer = _build_dock.get_child(i)
-		var stack := panel.get_child(0)
+		var slot_ref: Dictionary = _dock_slots[i]
+		var panel: PanelContainer = slot_ref["panel"]
+		var head_lbl: Label = slot_ref["Head"]
+		var route_lbl: Label = slot_ref["Route"]
+		var stats_lbl: Label = slot_ref["Stats"]
 		if i >= lo.exploits.size():
-			stack.get_node("Head").text = "%02d  EMPTY SLOT" % (i + 1)
-			stack.get_node("Head").modulate.a = 0.45
-			stack.get_node("Route").text = "awaiting vector"
-			stack.get_node("Stats").text = "—"
-			panel.tooltip_text = ""
+			var empty_head := "%02d  EMPTY SLOT" % (i + 1)
+			if head_lbl.text != empty_head:
+				head_lbl.text = empty_head
+			if not is_equal_approx(head_lbl.modulate.a, 0.45):
+				head_lbl.modulate.a = 0.45
+			if route_lbl.text != "awaiting vector":
+				route_lbl.text = "awaiting vector"
+			if stats_lbl.text != "—":
+				stats_lbl.text = "—"
+			if panel.tooltip_text != "":
+				panel.tooltip_text = ""
 			continue
 		var ex: Exploit = lo.exploits[i]
 		var r: ResolvedExploit = run.resolved[run._gid(ls, i)]
 		var equipped: Array = ex.equipped()
-		stack.get_node("Head").modulate.a = 1.0
+		if not is_equal_approx(head_lbl.modulate.a, 1.0):
+			head_lbl.modulate.a = 1.0
 		var title := "EMPTY" if equipped.is_empty() else String(equipped[0].module.display_name)
 		var rank := 0 if equipped.is_empty() else int(equipped[0].rank)
-		stack.get_node("Head").text = "%02d  %s ·%d" % [i + 1, title, rank]
+		var head_text := "%02d  %s ·%d" % [i + 1, title, rank]
+		if head_lbl.text != head_text:
+			head_lbl.text = head_text
 		var route := []
 		for j in range(1, equipped.size()):
 			route.append(String(equipped[j].module.display_name))
-		stack.get_node("Route").text = " + ".join(route) if not route.is_empty() else "built-in interval"
+		var route_text := " + ".join(route) if not route.is_empty() else "built-in interval"
+		if route_lbl.text != route_text:
+			route_lbl.text = route_text
 		var ready := "INERT" if r.inert else ("REARM" if run._fire_cd[run._gid(ls, i)] > 0.0 else "ARMED")
-		stack.get_node("Stats").text = "%s  /  DMG %.0f  /  %.2fs" % [ready, r.damage, r.cooldown]
-		stack.get_node("Stats").add_theme_color_override("font_color", WARN if r.inert else DIM)
-		panel.tooltip_text = String(lines[i])
+		var stats_text := "%s  /  DMG %.0f  /  %.2fs" % [ready, r.damage, r.cooldown]
+		if stats_lbl.text != stats_text:
+			stats_lbl.text = stats_text
+		var inert_col := 1 if r.inert else 0
+		if int(slot_ref["inert_color"]) != inert_col:
+			slot_ref["inert_color"] = inert_col
+			stats_lbl.add_theme_color_override("font_color", WARN if r.inert else DIM)
+		var tip := String(lines[i])
+		if panel.tooltip_text != tip:
+			panel.tooltip_text = tip
 
 func _bar(f: float, w: int) -> String:
 	var n := int(clampf(f, 0.0, 1.0) * w)
@@ -731,20 +816,13 @@ func _on_cards(cards: Array) -> void:
 	_overlay.visible = true
 
 func _show_cards() -> void:
-	_route_screen = false
-	_decline.visible = true
-	_fusion_buttons = []
+	var saved_cards := _cards_data
+	_clear_offer_cards()
+	_cards_data = saved_cards
 	_recipes.visible = false
 	_overlay.get_node("Title").text = \
 		"  LEVEL UP  ::  arrows to choose, enter to place, r for recipes, esc to decline"
 	var row: HBoxContainer = card_row()
-	for c in row.get_children():
-		row.remove_child(c)
-		c.queue_free()
-	_cards.clear()
-	_nav.clear()
-	_previews.clear()
-	_preview_labels.clear()
 	for entry in _cards_data:
 		var buttons: Array = []
 		var previews: Array = []
@@ -811,21 +889,11 @@ func _on_waiting(unresolved: int) -> void:
 	_overlay.visible = true
 
 func _on_fusion(matches: Array) -> void:
-	_route_screen = false
-	_decline.visible = true
+	_clear_offer_cards()
 	_recipes.visible = false
-	_cards_data = []
-	_fusion_buttons = []
 	_overlay.get_node("Title").text = \
 		"  FUSION  ::  arrows to choose, enter to compile, esc to decline"
 	var row: HBoxContainer = card_row()
-	for c in row.get_children():
-		row.remove_child(c)
-		c.queue_free()
-	_cards.clear()
-	_nav.clear()
-	_previews.clear()
-	_preview_labels.clear()
 	for i in matches.size():
 		var ei: int = matches[i][0]
 		var rec = matches[i][1]
@@ -1206,6 +1274,14 @@ func _preview_text(m: Module, target) -> String:
 ## point rather than a rescue.
 func _on_end(won: bool, salvage: int) -> void:
 	_overlay.visible = false
+	if _recipes != null:
+		_recipes.visible = false
+	if _pause_panel != null:
+		_pause_panel.visible = false
+	if _settings != null:
+		_settings.visible = false
+	if run != null:
+		run.user_paused = false
 	var t: Label = _end.get_node("Text")
 	var elapsed: float = SpawnDirector.SUBNET_SECONDS - run.time_left()
 	var head := "  CORE BREACHED" if won else "  PROCESS TERMINATED"
@@ -1364,7 +1440,14 @@ func _input(e: InputEvent) -> void:
 			and run != null and run._session != null \
 			and run._session.role != NetworkSession.Role.SOLO:
 		_toggle_netinfo()
-	elif _overlay.visible:
+	elif _recipes != null and _recipes.visible:
+		if e.is_action_pressed("recipes"):
+			_toggle_recipes()
+		else:
+			handled = false
+	elif _overlay.visible and not _end.visible \
+			and (_settings == null or not _settings.visible) \
+			and (_pause_panel == null or not _pause_panel.visible):
 		if e.is_action_pressed("ui_page_up") or e.is_action_pressed("ui_page_down"):
 			if _col < _preview_labels.size() and _preview_labels[_col] != null:
 				var preview := _preview_labels[_col] as RichTextLabel

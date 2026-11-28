@@ -263,11 +263,18 @@ func tick_windows_are_distinct() -> void:
 		Protocol.valid_tick(M.RESYNC, 107, ctx), true)
 	_check("a boundary past the ring is refused",
 		Protocol.valid_tick(M.END_CHECK, 100 + Lockstep.RING + 1, ctx), false)
-	var armed := {"executed": 100, "delay": 4, "boundary": 150}
-	_check("with a boundary armed, input is judged against it",
-		Protocol.valid_tick(M.INPUT, 151, armed), true)
-	_check("and input at the old executed is refused",
-		Protocol.valid_tick(M.INPUT, 100, armed), false)
+	var armed_reconn := {"executed": 100, "delay": 4, "boundary": 150, "reconnecting": true}
+	_check("with a boundary armed on reconnect, input past it is accepted",
+		Protocol.valid_tick(M.INPUT, 151, armed_reconn), true)
+	_check("and input at the stale executed is refused",
+		Protocol.valid_tick(M.INPUT, 100, armed_reconn), false)
+	var armed_live := {"executed": 100, "delay": 4, "boundary": 107, "reconnecting": false}
+	_check("on live RESYNC, records needed to reach the boundary stay accepted",
+		Protocol.valid_tick(M.INPUT, 100, armed_live), true)
+	_check("and records past the boundary are accepted for hold",
+		Protocol.valid_tick(M.INPUT, 108, armed_live), true)
+	_check("while records behind executed stay refused",
+		Protocol.valid_tick(M.INPUT, 99, armed_live), false)
 	finished["tick_windows_are_distinct"] = true
 
 ## A wrong protocol byte or a foreign session id never reaches a body decode;
