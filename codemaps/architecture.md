@@ -1,4 +1,4 @@
-> Generated: 2026-09-05 | Token-lean format for LLM context
+> Generated: 2026-11-28 | Token-lean format for LLM context
 
 # ROOTKIT — Architecture
 
@@ -23,20 +23,21 @@ Solo uses the same record-driven simulation as a multiplayer session.
 | `scripts/core/` | `Grid`, `FlowField`, deterministic `DetMath` |
 | `scripts/build/` | Pure module/equipped-module/exploit/loadout/compiler/resolved-exploit/player-sheet layer |
 | `scripts/combat/` | Packed `Population` and ordered `HitQueue` adjudication |
-| `scripts/run/` | Run coordinator, spawning, terrain, held blocks, HUD, backdrop, props and pure `Feel` |
+| `scripts/run/` | Run coordinator, spawning, terrain, teleporter, zone panels, held blocks, HUD, backdrop, props, pure `Feel` |
 | `scripts/net/` | Lockstep, session state, codec, ENet transport and presentation diagnostics |
-| `scripts/audio/` | Synthesized sound bank, SFX drain, threat-driven music |
-| `scripts/meta/` | SaveGame, BuildInfo, hub/shop/lobby and settings |
+| `scripts/audio/` | Synthesized sound bank, SFX drain, threat-driven music + harmonic ensemble |
+| `scripts/meta/` | `SaveGame`, `BuildInfo`, hub/shop/lobby and settings |
 | `scripts/update/` | Signed feed/archive verification and updater lifecycle |
-| `scripts/ui/` | Shared terminal theme and global CRT overlay |
-| `data/` | Code-defined module/enemy/recipe registries and SessionRules |
-| `shaders/` | Procedural rendering |
+| `scripts/ui/` | Shared terminal theme, HUD chrome and global CRT overlay |
+| `data/` | Code-defined module/enemy/recipe/program/route registries and `SessionRules` |
+| `relay/` | Room-code relay server + NAT-punch rendezvous (`RelayFrame`, `RelayRooms`, `RelayServer`) |
+| `shaders/` | Procedural glyph, CRT and vignette rendering |
 | `tests/`, `tools/` | Headless suites/perf fixture, windowed probes, manual/release tooling |
 
-Pure build, Feel, Synth, Lockstep, NetworkSession and Protocol code remains
-reachable without a scene tree. Transport is the only ENet-touching class.
-The simulation publishes events/state; audio and UI read them in the opposite
-direction rather than being called from combat.
+Pure build, `Feel`, `Synth`, `Lockstep`, `NetworkSession`, `Protocol`, `RelayFrame` and `RelayRooms`
+require no scene tree. `Transport` is the only ENet-touching class in the game client.
+The simulation publishes events/state; audio and UI read them in the opposite direction
+rather than being called from combat.
 
 ## Dependency graph
 
@@ -47,21 +48,21 @@ meta_screen → SaveGame / BuildInfo
      v
 run.gd → NetworkSession → Lockstep ← Transport (polled above guard)
   ├─ descriptor roster/counters → PlayerStats → Loadout → Compiler → ResolvedExploit
-  ├─ SpawnDirector, Terrain, Blocks
+  ├─ SpawnDirector, Terrain (single active subnet), Blocks
   ├─ Population ×5: enemies, projectiles, shards, botnet, hostiles
   ├─ Grid: window over party bounds; FlowField ×4: boss approach
   ├─ HitQueue → drain → death/flip → recycle
-  ├─ Feel.sfx → SFX drains; Music polls threat
-  └─ UI / backdrop / props / MultiMeshes: presentation
+  ├─ Feel.sfx → SFX drains; Feel.voice_pending + threat() → Music polls
+  └─ UI / backdrop / props / zone_panels / teleporter / MultiMeshes: presentation
 
 Updater + CRTOverlay survive menu ↔ run scene changes.
 ```
 
 `_derive_roster` reads each immutable roster row's `program` through `ProgramTable`:
-Operator starts packet, Ghost spike, Bulwark broadcast, Virus chain + corrupt.
+Operator starts `packet`, Ghost `spike`, Bulwark `broadcast`, Virus `chain` + `corrupt`.
 All start without an equipped trigger. Program sidegrades apply after counter-derived
 `PlayerStats` multipliers/sheet stats; remote builds never read local preferences.
-Card previews use a temporary Loadout and `compile_all`, not duplicate math.
+Card previews use a temporary `Loadout` and `compile_all`, never duplicate math.
 
 ## Tick — `run._physics_process`
 
@@ -69,64 +70,61 @@ Card previews use a temporary Loadout and `compile_all`, not duplicate math.
 |---|---|
 | `_snapshot_render_state`, `_poll_local_input` | Snapshot previous transforms, sample/stage the next full input record |
 | Transport poll, `_drain_inbox`, `_reconnect_step`, host relay flush | Incoming records and control; never consulted below the guard |
-| `_present(_dt)` | FX/feel/vignette/falling chunks; delta capped at `MAX_PRESENT_DT` |
+| `_present(_dt)` | FX/feel/vignette/falling chunks/teleporter; delta capped at `MAX_PRESENT_DT` |
 | Reconnect hold, `_roster_step`, `_sync_ring_roster`, recovery/ending | Tick-addressed membership and authority boundaries |
 | Ring readiness/snapshot hold | Missing records stall consumption and world advancement |
-| `take`, `_apply_records`, `_resolve_deadlines`, `_settle_offers` | Consume one record set, including card/fusion choices, even during modal holds |
-| Hitstop or world guard | Decrement hitstop; otherwise step only if not paused, dead, won or ended |
-| `_report_checksum` | After the consumed tick, including ticks whose world was held |
+| `take`, `_apply_records`, `_resolve_deadlines`, `_settle_offers` | Consume one record set, including card/fusion/route choices, even during modal holds |
+| Transfer countdown, hitstop or world guard | Step armed `transfer_ticks` (commit `_advance_subnet` at 36), decrement hitstop, else step world if active |
+| `_report_checksum` | Every `CHECKSUM_INTERVAL` ticks after consumption, pruning old checksums |
 
 `user_paused` gates the world only in solo. Online it is a local overlay;
 modal `paused` holds the world while input consumption continues.
 
 | `_step_world` sequence | Work |
 |---|---|
-| `queue.begin_tick`; `_step1_spawn` if FIGHTING | Open the queue before any producers; spawn only during fighting |
-| `_step2_integrate`; gate/collapse/blocks/network jobs/zones | Fixed-delta movement, life, interactions and hazards |
+| `queue.begin_tick`; `_step1_spawn` if FIGHTING | Open queue before producers; spawn waves/minibosses/boss during fighting |
+| `_step2_integrate`; collapse/blocks/network jobs/zones | Fixed-delta movement, life, teleporter/archive triggers, bosses and hazards |
 | `_step3_rebuild`; boss flow maintenance | Grid once per tick; at most one needed LIVE-slot flow rebuild, round-robin |
 | `_step4_steer`; `_step5_fire`; detect/hostiles | AI, owning-slot weapon emissions, damage/pickups |
-| `_steps78_drain` | Ordered hit adjudication and death/flip dispatch |
+| `_steps78_drain` | Ordered hit adjudication (`execute_below` immune on bosses/minibosses) and death/flip dispatch |
 | recycle/reapproach/splits; `_depth_sort` | Packed-array maintenance and one draw-order sort |
 
 All simulation aging uses `SessionRules.TICK_DT`, not the supplied frame delta.
-`STATE_FIELDS` classifies snapshot/hash fields; `NOT_IN_MANIFEST` explains
-excluded/reconstructed state. Restore validates primitives before any write.
-Presentation-aged `_hit_flash` is excluded from HASH despite its per-enemy array.
+`STATE_FIELDS` classifies snapshot/hash fields; `NOT_IN_MANIFEST` explains excluded/reconstructed
+state (`test_manifest` fails on unclassified vars). Restore validates primitives before any write.
+Presentation-aged state (`_hit_flash`, music masks, emission latches, regen flashes) stays in `NOT_IN_MANIFEST`.
 
-`DetMath` supplies simulation transcendentals. It must remain GDScript;
-engine builds must disable FP contraction. These build preconditions require
-cross-architecture probing on engine changes, not a same-machine unit test.
+`DetMath` supplies simulation transcendentals. It must remain GDScript; engine builds must
+disable FP contraction (`-ffp-contract=off` / `/fp:strict`). Verify with `tools/determinism_cross_arch.sh` on engine bumps.
 
 ## Campaign flow
 
 ```
 hub → solo run or lobby START → run
-  subnet 1/2: ICE dies → CLEARED → bank progress, open gate
-    collapse begins (75 s arena phase) → all LIVE slots walk through corridor
-    OfferKind.ROUTE → tick-addressed plurality vote → next-arena modifiers
-    _advance_subnet → clear transient populations, heal LIVE slots,
-                      reset director, Terrain.enter_next()
-  subnet 3: ICE dies → bank progress → terminal WIN
+  subnet 1 (Sentinel Array) / subnet 2 (Worm.exe):
+    boss dies (_is_boss_kill) → CLEARED → bank progress, activate teleporter, begin collapse (75 s)
+    all LIVE slots gather on teleporter pad → OfferKind.ROUTE (3 of 7 routes)
+    plurality vote → arm 90-tick transfer above guard
+    at 36 ticks remaining → _advance_subnet:
+      regenerate single-subnet terrain (seed + subnet + route_active)
+      clear transient populations, heal LIVE slots (30%), reboot DEAD co-op teammates (50% HP)
+      reset director/jobs/boss state, place party on validated entry pad, prime arrivals
+  subnet 3 (Root Cause): boss dies → bank progress → terminal WIN
 ```
 
-All arenas/corridors are plotted before play on one terrain grid. Transition
-changes the current arena; it does not regenerate terrain or teleport players.
-Every arena reserves four validated entry positions. `_derive_roster` places each
-roster slot at its own arena-0 point and primes interpolation. Unsafe generated
-pads stop startup with an explicit error and return-to-menu action. Reconnects
-use a bounded, safe search near a LIVE party, excluding occupied footprints;
-same-tick returns apply in slot order. No-LIVE returns validate their reserved
-point; an unsafe return is DEAD, never revived in rock or void.
-Route votes are implemented; teleporters and bespoke bosses remain proposals.
-Optional vault/relay/upload jobs run through `_step_network_ops` below the world
-guard. Job state, route ballots/modifiers and the dedicated route RNG are hashed
-and snapshotted. Gameplay protocol is 5; snapshot version is 2.
+Only the current subnet is loaded (`_make_subnet_terrain`): `terrain.current` is always `0` and
+`terrain.subnet_number` (1..3) identifies its theme. Each subnet reserves four validated entry pads
+(unsafe generation halts with `_refuse_generation` and return-to-menu) plus an optional east
+hidden archive unlocked by completing the subnet's network job (`room_unlocked`, `room_claimed`,
+claimable during `FIGHTING` or `CLEARED`). Reconnects search safe unoccupied footprints near a LIVE
+party in numeric slot order; no-LIVE returns validate their reserved pad or enter `DEAD`.
+Gameplay `SessionRules.PROTOCOL = 7`; `SNAPSHOT_VERSION = 4`.
 
 ## Capacities and budgets
 
 | Constant | Value | Constant | Value |
 |---|---|---|---|
-| `ARENA_SIZE` | 7104×4416 | `CELL` | 32 |
+| `ARENA_SIZE` | 8256×4992 | `CELL` | 32 |
 | `GRID_WINDOW` / `MAX_WINDOW` | 3200 / 7200 | `LEASH` | 4000 |
 | `MAX_ENEMIES` | 600 | `MAX_PROJECTILES` | 400 |
 | `MAX_SHARDS` | 1500 | `MAX_BOTNET` | 64 |
@@ -137,48 +135,38 @@ and snapshotted. Gameplay protocol is 5; snapshot version is 2.
 | `RECYCLE_RADIUS` / `RECYCLE_PER_TICK` | 1150 / 3 | `MAX_PRESENT_DT` | 0.1 |
 | `Lockstep.RING` | 128 | `PROPS_Z` | 8 |
 
-The live grid follows the party's bounding box rather than allocating work for
-the whole campaign. Parallel per-entity arrays must reset on spawn and relocate
-with swap-removal; `_order` is rebuilt wholesale by `_depth_sort`.
+The live grid follows the party's bounding box. Parallel per-entity arrays must reset on spawn and
+relocate with swap-removal (`_relocate_enemy`, `_hostile_life` on `hostiles.despawn`); `_order` is
+rebuilt wholesale by `_depth_sort`.
 
 ## Build, run, test
 
 ```bash
 godot
-# Selected suites plus the explicit perf gate.
-tools/run_tests.sh test_build test_slots perf_milestone0
-# All suites plus perf:
-tools/run_tests.sh
-# All functional suites without perf:
-tools/run_tests.sh --fast
+tools/run_tests.sh test_build test_slots perf_milestone0  # selected suites + perf gate
+tools/run_tests.sh                                        # all 66 suites + perf_milestone0 (67 runs)
+tools/run_tests.sh --fast                                 # all 66 functional suites, skip perf
 ```
 
 Named suites replace the default list; they do not implicitly append perf.
-The runner inspects stderr and exit/verdict: any SCRIPT ERROR or Parse Error
-fails regardless of PASS text. Real-UDP suites need loopback socket access.
-Windowed `tools/shot_*.gd` capture real rendering; headless mode has no texture.
+The runner fails a suite on any `SCRIPT ERROR` or `Parse Error` on stderr regardless of printed `PASS`.
+Real-UDP suites (`test_transport_loopback`, `test_relay`, `test_transport_punch`) require loopback UDP.
+Windowed `tools/shot_*.gd` capture real rendering; `--headless` has no texture.
 
 ## Online co-op, releases and updates
 
-Menu owns the connection until `_launch_session` reparents it into the run.
-Online room-code play and direct-address LAN hosting share the session layer;
-wire/recovery/relay details are in `codemaps/net.md`.
-`BuildInfo.version()` is the canonical handshake/updater version;
-`display_version()` is the human-facing form.
-
-Updater fetches the HTTPS GitHub Release `latest.json` feed, verifies archives
-through `UpdateFeed` and exposes menu-controlled install-now/install-on-quit.
-Its autoload survives a running session; the HUD reports availability without
-opening an install modal mid-run. CI, signed release and feed tools are mapped
-in `codemaps/build.md`.
+Menu owns `NetworkSession` + `Transport` until `_launch_session` reparents it into `run`.
+`BuildInfo.version()` is the canonical handshake/updater version; `display_version()` is UI-facing.
+`Updater` fetches GitHub Release `latest.json`, verifies RSA-4096 signatures via `UpdateFeed`, and
+exposes menu-controlled install-now / install-on-quit (HUD notifies without mid-run modals).
 
 ## Per-area detail
 
 | Map | Covers |
 |---|---|
 | `build.md` | Modules, compilation, auto-slot/fusion rules, release/test tooling |
-| `combat.md` | World, AI, terrain, population, spatial index, campaign |
+| `combat.md` | World, AI, bosses, terrain, teleporter, population, spatial index, campaign |
 | `net.md` | Session rules, wire, relay/punching, recovery, endings and parking |
-| `data.md` | Registries, save schema, hostile-input guards, unlock ladder |
+| `data.md` | Registries, routes, save schema, hostile-input guards, unlock ladder |
 | `ui.md` | HUD, card previews, hub/shop/lobby, theme, rendering and capture tools |
-| `audio.md` | Synth, SFX pool, generative music and Feel |
+| `audio.md` | Synth, SFX pool, generative music, harmonic ensemble and `Feel` |
