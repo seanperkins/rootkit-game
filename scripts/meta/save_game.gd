@@ -55,19 +55,12 @@ const PREF_STRINGS := {
 ## impossible to repeat: a player stat has no landing site in the exploit
 ## namespace, so it cannot be quietly delivered as something else.
 const SHEET_EFFECT := {
-	&"memory":     {&"integrity": 8.0},
-	&"firewall":   {&"armor": 0.6},
-	&"encryption": {&"defense": 6.0},
-	&"bus_speed":  {&"clock_speed": 6.0},
-	&"bandwidth":  {&"pickup_radius": 6.0},
-	## cooling used to be the only shop line that could change how fast a
-	## weapon fires (haste -0.03 a rank, straight onto every vector's
-	## cooldown). Firing frequency is the trigger column's now, so the line
-	## buys movement instead — the sheet namespace, which never reaches the
-	## compiler. NOTE: this puts it on the SAME stat as bus_speed at the same
-	## step; the two lines want merging or re-differentiating in a balance
-	## pass, and that is a deliberate open item rather than an oversight.
-	&"cooling":    {&"clock_speed": 6.0},
+	&"memory":       {&"integrity": 8.0},
+	&"firewall":     {&"armor": 0.6},
+	&"encryption":   {&"defense": 6.0},
+	&"bus_speed":    {&"clock_speed": 6.0},
+	&"bandwidth":    {&"pickup_radius": 6.0},
+	&"overclock_xp": {&"xp_gain": 0.05},
 }
 
 const MULT_EFFECT := {
@@ -82,8 +75,9 @@ static func _default() -> Dictionary:
 		"version": VERSION,
 		"salvage": 0,
 		"buffs": {
-			"cpu_cycles": 0, "cooling": 0, "memory": 0, "firewall": 0,
+			"cpu_cycles": 0, "draft_control": 0, "memory": 0, "firewall": 0,
 			"encryption": 0, "bus_speed": 0, "addressing": 0, "bandwidth": 0,
+			"overclock_xp": 0,
 		},
 		"unlocked": [],
 		"kills": 0,
@@ -170,15 +164,23 @@ static func _num(v, fallback: float) -> float:
 ## optional — a typeof(v) == TYPE_INT check would reject the file the game just
 ## wrote. Ranges are clamped because user://save.json is plaintext and is the
 ## only user-controlled input in the game.
+static func _sanitise_buffs(raw_buffs) -> Dictionary:
+	var out: Dictionary = _default()["buffs"].duplicate()
+	if typeof(raw_buffs) == TYPE_DICTIONARY:
+		for k in out:
+			out[k] = clampi(int(_num(raw_buffs.get(k, 0), 0.0)), 0, BUFF_MAX)
+		# Legacy migration: "cooling" became "draft_control". Copy into
+		# "draft_control" when absent or 0, and never retain the old key.
+		if raw_buffs.has("cooling") and out["draft_control"] == 0:
+			out["draft_control"] = clampi(int(_num(raw_buffs.get("cooling", 0), 0.0)), 0, BUFF_MAX)
+	return out
+
 static func _sanitise(d: Dictionary) -> Dictionary:
 	var out := _default()
 	out["salvage"] = clampi(int(_num(d.get("salvage", 0), 0.0)), 0, 1_000_000_000)
 	out["kills"] = maxi(0, int(_num(d.get("kills", 0), 0.0)))
 	out["flips"] = maxi(0, int(_num(d.get("flips", 0), 0.0)))
-	var b = d.get("buffs", {})
-	if typeof(b) == TYPE_DICTIONARY:
-		for k in out["buffs"]:
-			out["buffs"][k] = clampi(int(_num(b.get(k, 0), 0.0)), 0, BUFF_MAX)
+	out["buffs"] = _sanitise_buffs(d.get("buffs", {}))
 	# The CONTAINER type is guarded before it is indexed, exactly as buffs and
 	# unlocked are. Without it {"prefs": "owned"} makes prefs.get(...) a runtime
 	# error and takes the whole load path with it.
@@ -367,14 +369,9 @@ static func session_counters() -> Dictionary:
 ## byte-stable given equal inputs, which is what lets two peers derive an
 ## identical descriptor.
 static func sanitise_session_counters(raw) -> Dictionary:
-	var out := {"buffs": {}, "kills": 0, "flips": 0}
-	for k in _default()["buffs"]:
-		out["buffs"][k] = 0
+	var out := {"buffs": _sanitise_buffs({}), "kills": 0, "flips": 0}
 	if typeof(raw) == TYPE_DICTIONARY:
-		var b = raw.get("buffs", {})
-		if typeof(b) == TYPE_DICTIONARY:
-			for k in out["buffs"]:
-				out["buffs"][k] = clampi(int(_num(b.get(k, 0), 0.0)), 0, BUFF_MAX)
+		out["buffs"] = _sanitise_buffs(raw.get("buffs", {}))
 		out["kills"] = maxi(0, int(_num(raw.get("kills", 0), 0.0)))
 		out["flips"] = maxi(0, int(_num(raw.get("flips", 0), 0.0)))
 	return out

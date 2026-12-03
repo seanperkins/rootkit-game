@@ -10,7 +10,7 @@ extends SceneTree
 ## readable headlessly, so the check that actually matters is automatable and
 ## nobody has to remember to look.
 
-const EXPECTED_CHECKS := 40
+const EXPECTED_CHECKS := 43
 
 var failures := 0
 var checks := 0
@@ -158,6 +158,11 @@ func fits_the_viewport() -> void:
 	_check("the upgrade rows are in a ScrollContainer", scroll != null, true)
 	_check("the salvage label is populated",
 		main._salvage != null and String(main._salvage.text).contains("salvage"), true)
+	_check("the shop renders all 9 upgrade rows", main._rows.size(), 9)
+	_check("Draft Control row is present",
+		_find(main, "Label", "Draft Control") != null, true)
+	_check("Overclock XP row is present",
+		_find(main, "Label", "Overclock XP") != null, true)
 	main._back()
 	for i in 4:
 		await process_frame

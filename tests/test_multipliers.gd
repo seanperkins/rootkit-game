@@ -19,7 +19,8 @@ func _initialize() -> void:
 	print("ROOTKIT — global multipliers\n")
 	await process_frame
 	await attack_reaches_combat()
-	await cooling_moves_the_player_not_the_gun()
+	await bus_speed_moves_the_player_not_the_gun()
+	await overclock_xp_scales_xp_gain()
 	corruption_scales()
 	exclusions_hold()
 	no_global_touches_cadence()
@@ -36,8 +37,7 @@ func _check(label: String, got, want) -> void:
 		failures += 1
 
 func _clear_buffs() -> void:
-	for name in ["cpu_cycles", "cooling", "memory", "firewall",
-			"encryption", "bus_speed", "addressing", "bandwidth"]:
+	for name in SaveGame._default()["buffs"]:
 		SaveGame.load_state()["buffs"][name] = 0
 
 ## Reads what a freshly-started run actually compiled, so the assertion covers
@@ -64,15 +64,14 @@ func attack_reaches_combat() -> void:
 		buffed.damage, base_damage * 1.40)
 	_clear_buffs()
 
-## The line that used to buy fire rate. It still has to REACH the run — the
-## whole point of this file — but it lands on the player sheet now, and the
-## compiled weapon must not move at all.
-func cooling_moves_the_player_not_the_gun() -> void:
+## Bus speed moves the player through the sheet namespace, and the compiled
+## weapon must not move at all.
+func bus_speed_moves_the_player_not_the_gun() -> void:
 	_clear_buffs()
 	var base: ResolvedExploit = await _starting_exploit()
 	var base_cd: float = base.cooldown
 
-	SaveGame.load_state()["buffs"]["cooling"] = 10
+	SaveGame.load_state()["buffs"]["bus_speed"] = 10
 	var run: Node2D = load("res://scenes/run.tscn").instantiate()
 	root.add_child(run)
 	await process_frame
@@ -82,9 +81,26 @@ func cooling_moves_the_player_not_the_gun() -> void:
 	run.queue_free()
 	await process_frame
 
-	_check("cooling no longer touches the weapon's cadence", buffed.cooldown, base_cd)
-	_check("cooling r10 reaches the run as move speed", speed,
+	_check("bus_speed does not touch the weapon's cadence", buffed.cooldown, base_cd)
+	_check("bus_speed r10 reaches the run as move speed", speed,
 		float(PlayerStats.BASE[&"clock_speed"]) + 60.0)
+	_clear_buffs()
+
+func overclock_xp_scales_xp_gain() -> void:
+	_clear_buffs()
+	SaveGame.load_state()["buffs"]["overclock_xp"] = 10
+	SaveGame.load_state()["buffs"]["draft_control"] = 10
+	var run: Node2D = load("res://scenes/run.tscn").instantiate()
+	root.add_child(run)
+	await process_frame
+	run.input_override = Vector2.ZERO
+	var xp_gain: float = run._sheet[run.local_slot][&"xp_gain"]
+	run.queue_free()
+	await process_frame
+
+	_check("overclock_xp r10 adds +0.50 to base xp_gain (1.50 total)", xp_gain, 1.50)
+	_check("draft_control does not leak into compiler mults",
+		SaveGame.multipliers().has(&"draft_control"), false)
 	_clear_buffs()
 
 ## corruption is a damage type. If attack scaled only damage, the game's headline

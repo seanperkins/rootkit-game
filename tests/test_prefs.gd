@@ -15,7 +15,8 @@ const CASES := ["defaults_are_sane", "out_of_range_clamps",
 	"a_non_dictionary_prefs_yields_defaults", "hostile_per_key_values",
 	"a_hostile_version_does_not_discard_the_save",
 	"scalars_survive_hostile_values", "a_v2_file_loads_with_default_prefs",
-	"set_pref_rejects_non_finite", "a_round_trip_preserves_what_was_set"]
+	"set_pref_rejects_non_finite", "a_round_trip_preserves_what_was_set",
+	"legacy_cooling_migrates_to_draft_control"]
 
 func _initialize() -> void:
 	print("ROOTKIT — prefs\n")
@@ -29,6 +30,7 @@ func _initialize() -> void:
 	a_v2_file_loads_with_default_prefs()
 	set_pref_rejects_non_finite()
 	a_round_trip_preserves_what_was_set()
+	legacy_cooling_migrates_to_draft_control()
 	print("")
 	for c in CASES:
 		if not finished.has(c):
@@ -162,3 +164,27 @@ func a_round_trip_preserves_what_was_set() -> void:
 	_check("shake zero survives a round trip", p["shake"], 0.0)
 	_check("and so does a fractional volume", p["volume_master"], 0.25)
 	finished["a_round_trip_preserves_what_was_set"] = true
+
+func legacy_cooling_migrates_to_draft_control() -> void:
+	var d := _load_raw('{"version":3,"buffs":{"cooling":4}}')
+	_check("legacy cooling migrates into draft_control on load",
+		d["buffs"].get("draft_control", -1), 4)
+	_check("legacy cooling key is dropped on load",
+		d["buffs"].has("cooling"), false)
+	_check("overclock_xp defaults to zero",
+		d["buffs"].get("overclock_xp", -1), 0)
+
+	var keep := _load_raw('{"version":3,"buffs":{"cooling":4,"draft_control":7}}')
+	_check("non-zero draft_control is not overwritten by legacy cooling",
+		keep["buffs"].get("draft_control", -1), 7)
+	_check("legacy cooling key is still dropped when both present",
+		keep["buffs"].has("cooling"), false)
+
+	var c := SaveGame.sanitise_session_counters({"buffs": {"cooling": 4}, "kills": 2, "flips": 1})
+	_check("sanitise_session_counters migrates cooling to draft_control",
+		c["buffs"].get("draft_control", -1), 4)
+	_check("sanitise_session_counters drops cooling",
+		c["buffs"].has("cooling"), false)
+	_check("sanitise_session_counters keeps all 9 buffs",
+		c["buffs"].size(), 9)
+	finished["legacy_cooling_migrates_to_draft_control"] = true

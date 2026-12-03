@@ -17,6 +17,7 @@ func _initialize() -> void:
 	unlocks()
 	derivation_routes_through_counters()
 	clamping()
+	legacy_cooling_migration_and_shop_sync()
 	bak_recovery()
 	print("")
 	if failures == 0: print("  PASS — all cases")
@@ -37,7 +38,7 @@ func price_curve() -> void:
 	for n in SaveGame.BUFF_MAX:
 		total += SaveGame.buff_price(n)
 	_check("maxing one line costs 1950", total, 1950)
-	_check("all eight lines cost 15600", total * 8, 15600)
+	_check("all nine lines cost 17550", total * 9, 17550)
 
 func buying() -> void:
 	SaveGame.use_fresh_state()
@@ -47,32 +48,31 @@ func buying() -> void:
 	_check("salvage debited by the price", SaveGame.load_state()["salvage"], 140)
 	_check("rank incremented", SaveGame.load_state()["buffs"]["cpu_cycles"], 1)
 	_check("next price stepped up", SaveGame.buff_price(1), 90)
-	SaveGame.load_state()["buffs"]["cooling"] = SaveGame.BUFF_MAX
-	_check("maxed line refuses further purchase", SaveGame.buy(&"cooling"), false)
+	SaveGame.load_state()["buffs"]["draft_control"] = SaveGame.BUFF_MAX
+	_check("maxed line refuses further purchase", SaveGame.buy(&"draft_control"), false)
 
 ## A buff that does not reach the player or the compiler is a buff that does
-## nothing. Every one of the eight shop lines is asserted POSITIVELY here: the
-## previous version of this test checked only that a key was ABSENT, which an
-## aborted function satisfies for free, and that is precisely how the
-## save_game.gd:168 partial-table bug survived in a green suite.
+## nothing. Every one of the nine shop lines is asserted POSITIVELY here.
 func buffs_split_into_sheet_and_mults() -> void:
 	SaveGame.use_fresh_state()
-	var names := ["cpu_cycles", "cooling", "memory", "firewall",
-		"encryption", "bus_speed", "addressing", "bandwidth"]
+	var names := ["cpu_cycles", "draft_control", "memory", "firewall",
+		"encryption", "bus_speed", "addressing", "bandwidth", "overclock_xp"]
 	for name in names:
 		SaveGame.load_state()["buffs"][name] = SaveGame.BUFF_MAX
 
 	var sheet := SaveGame.player_sheet()
-	_check("memory     -> integrity +80",     sheet.get(&"integrity", 0.0), 80.0)
-	_check("firewall   -> armor +6",          sheet.get(&"armor", 0.0), 6.0)
-	_check("encryption -> defense +60",       sheet.get(&"defense", 0.0), 60.0)
-	_check("bus_speed + cooling -> clock_speed +120",
-		sheet.get(&"clock_speed", 0.0), 120.0)
-	_check("bandwidth  -> pickup_radius +60", sheet.get(&"pickup_radius", 0.0), 60.0)
+	_check("memory       -> integrity +80",     sheet.get(&"integrity", 0.0), 80.0)
+	_check("firewall     -> armor +6",          sheet.get(&"armor", 0.0), 6.0)
+	_check("encryption   -> defense +60",       sheet.get(&"defense", 0.0), 60.0)
+	_check("bus_speed    -> clock_speed +60",   sheet.get(&"clock_speed", 0.0), 60.0)
+	_check("bandwidth    -> pickup_radius +60", sheet.get(&"pickup_radius", 0.0), 60.0)
+	_check("overclock_xp -> xp_gain +0.50",     sheet.get(&"xp_gain", 0.0), 0.50)
+	_check("PlayerStats.sheet applies xp_gain delta",
+		PlayerStats.sheet(sheet)[&"xp_gain"], 1.50)
 
 	var mult := SaveGame.multipliers()
 	_check("cpu_cycles -> attack +0.40", mult.get(&"attack", 0.0), 0.40)
-	_check("cooling is no longer a multiplier at all", mult.has(&"haste"), false)
+	_check("haste is absent from multipliers", mult.has(&"haste"), false)
 	_check("addressing -> reach +0.30",  mult.get(&"reach", 0.0), 0.30)
 
 	# The two namespaces never leak into each other. A player stat reaching the
@@ -80,6 +80,7 @@ func buffs_split_into_sheet_and_mults() -> void:
 	# sheet would be the same mistake mirrored.
 	_check("sheet carries no multiplier", sheet.has(&"attack"), false)
 	_check("mults carry no player stat",  mult.has(&"integrity"), false)
+	_check("mults carry no xp_gain",      mult.has(&"xp_gain"), false)
 
 	# PlayerStats.mults is the converter: the shop stores deltas, the compiler
 	# multiplies by absolutes. Handing it a raw 0.40 would scale damage DOWN.
@@ -147,11 +148,40 @@ func clamping() -> void:
 	var d := SaveGame.load_state()
 	_check("negative salvage clamped to 0", d["salvage"], 0)
 	_check("out-of-range buff clamped to max", d["buffs"]["cpu_cycles"], SaveGame.BUFF_MAX)
-	_check("negative buff clamped to 0", d["buffs"]["cooling"], 0)
+	_check("negative legacy cooling clamped to 0 in draft_control", d["buffs"]["draft_control"], 0)
+	_check("legacy cooling dropped", d["buffs"].has("cooling"), false)
 	_check("negative kills clamped to 0", d["kills"], 0)
 	_check("unknown module id dropped", d["unlocked"].size(), 1)
 	_check("path-traversal id dropped", "../../etc/passwd" in d["unlocked"], false)
 	_check("valid id kept", "worm" in d["unlocked"], true)
+
+func legacy_cooling_migration_and_shop_sync() -> void:
+	SaveGame.use_fresh_state()
+	var f := FileAccess.open(SaveGame.PATH, FileAccess.WRITE)
+	f.store_string('{"version":3,"buffs":{"cooling":4}}')
+	f.close()
+	SaveGame._cache = {}
+	var d := SaveGame.load_state()
+	_check("load_state migrates cooling -> draft_control",
+		d["buffs"].get("draft_control", -1), 4)
+	_check("load_state drops cooling", d["buffs"].has("cooling"), false)
+
+	var c := SaveGame.sanitise_session_counters({"buffs": {"cooling": 4}})
+	_check("sanitise_session_counters migrates cooling -> draft_control",
+		c["buffs"].get("draft_control", -1), 4)
+	_check("sanitise_session_counters drops cooling", c["buffs"].has("cooling"), false)
+
+	var shop_script: Script = load("res://scripts/meta/meta_screen.gd")
+	var shop_buffs: Array = shop_script.BUFFS
+	var default_buffs: Dictionary = SaveGame._default()["buffs"]
+	_check("meta_screen.BUFFS has 9 entries", shop_buffs.size(), 9)
+	_check("SaveGame._default()['buffs'] has 9 entries", default_buffs.size(), 9)
+	var all_match := true
+	for row in shop_buffs:
+		if not default_buffs.has(String(row[0])):
+			all_match = false
+	_check("every meta_screen.BUFFS id exists in SaveGame._default()['buffs']",
+		all_match, true)
 
 ## A truncated write must recover from .bak, not wipe every unlock the player has.
 func bak_recovery() -> void:
