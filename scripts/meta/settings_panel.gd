@@ -23,6 +23,7 @@ const ROWS := [
 	["volume_music", "music volume", 0.1],
 	["shake", "screen shake", 0.25],
 	["damage_numbers", "damage numbers", 1.0],
+	["fullscreen", "fullscreen", 1.0],
 ]
 
 signal closed
@@ -115,16 +116,17 @@ func _refresh() -> void:
 	var p := SaveGame.prefs()
 	for key in _value_labels:
 		var v := float(p[key])
-		if key == "damage_numbers":
+		if key == "damage_numbers" or key == "fullscreen":
 			_value_labels[key].text = "on" if v > 0.5 else "off"
 		elif key == "shake":
 			_value_labels[key].text = "off" if v <= 0.0 else "%.2fx" % v
 		else:
 			_value_labels[key].text = "%d%%" % int(round(v * 100.0))
 
-## Push the audio prefs at the engine. The bus guard lives in sfx.gd, because a
-## missing bus returns -1 and set_bus_volume_db(-1, x) errors on every press —
-## and it emits ERROR:, not SCRIPT ERROR:, so the test runner would not see it.
+## Push the audio and display prefs at the engine. The bus guard lives in
+## sfx.gd, because a missing bus returns -1 and set_bus_volume_db(-1, x) errors
+## on every press — and it emits ERROR:, not SCRIPT ERROR:, so the test runner
+## would not see it.
 func apply() -> void:
 	var p := SaveGame.prefs()
 	var sfx := load("res://scripts/audio/sfx.gd")
@@ -136,6 +138,16 @@ func apply() -> void:
 		var lin := float(p["volume_master"])
 		AudioServer.set_bus_mute(master, lin <= 0.0)
 		AudioServer.set_bus_volume_db(master, linear_to_db(maxf(lin, 0.0001)))
+	if DisplayServer.get_name() != "headless":
+		var want_fs := float(p.get("fullscreen", 1.0)) > 0.5
+		var cur_mode := DisplayServer.window_get_mode()
+		var is_fs := cur_mode == DisplayServer.WINDOW_MODE_FULLSCREEN \
+			or cur_mode == DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN
+		if want_fs and not is_fs:
+			DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
+		elif not want_fs and is_fs:
+			DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+			DisplayServer.window_set_size(Vector2i(1280, 720))
 
 func open() -> void:
 	_refresh()

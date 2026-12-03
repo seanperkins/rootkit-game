@@ -5,6 +5,12 @@ config/name="ROOTKIT"
 config/version="0.1.0"
 config/features=PackedStringArray("4.7", "Forward Plus")
 run/main_scene="res://scenes/main.tscn"
+config/icon="res://packaging/icon.png"
+boot_splash/bg_color=Color(0.016, 0.031, 0.027, 1)
+boot_splash/show_image=true
+boot_splash/image="res://packaging/logo_splash.png"
+boot_splash/fullsize=false
+boot_splash/use_filter=true
 
 [autoload]
 
@@ -25,6 +31,7 @@ viewport/hdr_2d=true
 
 window/size/viewport_width=1280
 window/size/viewport_height=720
+window/size/mode=3
 window/stretch/mode="canvas_items"
 ; ADAPTIVE (2), not the default ENABLED (1). Blocking vsync has exactly two
 ; speeds on a 60 Hz panel: a frame that fits shows at 60, and a frame that

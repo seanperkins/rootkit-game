@@ -29,6 +29,7 @@ const PREF_RANGES := {
 	"shake": [0.0, 2.0],
 	# Stored as a number so one _num path covers every key; read as a bool.
 	"damage_numbers": [0.0, 1.0],
+	"fullscreen": [0.0, 1.0],
 	"turbo": [0.0, 1.0],
 	"security_level": [0.0, float(SessionRules.MAX_SECURITY)],
 }
@@ -93,6 +94,7 @@ static func _default() -> Dictionary:
 			"volume_music": 0.5,
 			"shake": 1.0,
 			"damage_numbers": 1.0,
+			"fullscreen": 1.0,
 			"turbo": 0.0,
 			"security_level": 0.0,
 			"display_name": "",

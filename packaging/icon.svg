@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <radialGradient id="bgGrad" cx="50%" cy="44%" r="58%">
+      <stop offset="0%" stop-color="#0d241c"/>
+      <stop offset="58%" stop-color="#06120e"/>
+      <stop offset="100%" stop-color="#040807"/>
+    </radialGradient>
+    <linearGradient id="frameGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4ef2ff" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#00ff88" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#1f6b4b" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="coreGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0d291f"/>
+      <stop offset="100%" stop-color="#040c09"/>
+    </linearGradient>
+    <filter id="greenGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="12" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="cyanGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="squircle">
+      <rect x="88" y="88" width="848" height="848" rx="188" ry="188"/>
+    </clipPath>
+  </defs>
+
+  <!-- Outer rounded macOS-balanced chassis -->
+  <rect x="88" y="88" width="848" height="848" rx="188" ry="188" fill="url(#bgGrad)"/>
+
+  <!-- Subtle tactical grid & circuit traces clipped inside chassis -->
+  <g clip-path="url(#squircle)">
+    <g stroke="#113125" stroke-width="2" opacity="0.75">
+      <line x1="88" y1="224" x2="936" y2="224"/>
+      <line x1="88" y1="352" x2="936" y2="352"/>
+      <line x1="88" y1="480" x2="936" y2="480"/>
+      <line x1="88" y1="608" x2="936" y2="608"/>
+      <line x1="88" y1="736" x2="936" y2="736"/>
+      <line x1="224" y1="88" x2="224" y2="936"/>
+      <line x1="352" y1="88" x2="352" y2="936"/>
+      <line x1="480" y1="88" x2="480" y2="936"/>
+      <line x1="608" y1="88" x2="608" y2="936"/>
+      <line x1="736" y1="88" x2="736" y2="936"/>
+    </g>
+
+    <!-- Diagonal bus traces radiating from core -->
+    <g stroke="#297a63" stroke-width="10" stroke-linecap="round" fill="none" opacity="0.65">
+      <polyline points="512,188 512,118"/>
+      <polyline points="512,836 512,906"/>
+      <polyline points="188,512 118,512"/>
+      <polyline points="836,512 906,512"/>
+      <polyline points="292,292 224,224 164,224"/>
+      <polyline points="732,292 800,224 860,224"/>
+      <polyline points="292,732 224,800 164,800"/>
+      <polyline points="732,732 800,800 860,800"/>
+    </g>
+
+    <!-- Subtle top phosphor scan highlight -->
+    <rect x="88" y="88" width="848" height="18" fill="#8cffb8" opacity="0.10"/>
+  </g>
+
+  <!-- Chassis border -->
+  <rect x="88" y="88" width="848" height="848" rx="188" ry="188"
+        fill="none" stroke="url(#frameGrad)" stroke-width="18"/>
+
+  <!-- Outer chamfered diamond ring (isometric arena echo) -->
+  <polygon points="512,178 846,512 512,846 178,512"
+           fill="url(#coreGrad)" stroke="#00ff88" stroke-width="22"
+           stroke-linejoin="round" filter="url(#greenGlow)"/>
+
+  <!-- Inner precision cyan rail -->
+  <polygon points="512,232 792,512 512,792 232,512"
+           fill="none" stroke="#4ef2ff" stroke-width="8"
+           stroke-linejoin="round" opacity="0.72"/>
+
+  <!-- Cardinal circuit nodes -->
+  <g filter="url(#cyanGlow)">
+    <circle cx="512" cy="178" r="22" fill="#4ef2ff"/>
+    <circle cx="846" cy="512" r="22" fill="#4ef2ff"/>
+    <circle cx="512" cy="846" r="22" fill="#4ef2ff"/>
+    <circle cx="178" cy="512" r="22" fill="#4ef2ff"/>
+  </g>
+  <g fill="#040807">
+    <circle cx="512" cy="178" r="9"/>
+    <circle cx="846" cy="512" r="9"/>
+    <circle cx="512" cy="846" r="9"/>
+    <circle cx="178" cy="512" r="9"/>
+  </g>
+
+  <!-- Bold geometric >_ rootkit sigil (legible down to 16px) -->
+  <g filter="url(#greenGlow)" stroke-linecap="round" stroke-linejoin="round">
+    <polyline points="392,434 494,512 392,590"
+              fill="none" stroke="#8cffb8" stroke-width="52"/>
+    <line x1="524" y1="586" x2="646" y2="586"
+          stroke="#4ef2ff" stroke-width="48"/>
+  </g>
+
+  <!-- Breach indicator pip on top-right trace vertex -->
+  <circle cx="800" cy="224" r="18" fill="#ff3b5c" filter="url(#cyanGlow)"/>
+</svg>

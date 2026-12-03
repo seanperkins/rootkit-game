@@ -69,6 +69,7 @@ func defaults_are_sane() -> void:
 	_check("sfx volume default", p["volume_sfx"], 0.8)
 	_check("shake default", p["shake"], 1.0)
 	_check("damage numbers default on", p["damage_numbers"], 1.0)
+	_check("fullscreen default on", p["fullscreen"], 1.0)
 	finished["defaults_are_sane"] = true
 
 func out_of_range_clamps() -> void:
