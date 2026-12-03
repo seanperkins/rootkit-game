@@ -18,14 +18,15 @@ const HOT := Color(1.0, 0.72, 0.35)
 ## d["buffs"][id] directly with no .get, so a name present here and missing there
 ## crashes the shop on open.
 const BUFFS := [
-	[&"cpu_cycles", "+CPU cycles", "attack x1.04 per rank"],
-	[&"cooling",    "+cooling",    "move speed +6 per rank"],
-	[&"memory",     "+memory",     "integrity +8 per rank"],
-	[&"firewall",   "+firewall",   "armor +0.6 per rank"],
-	[&"encryption", "+encryption", "defense +6 per rank"],
-	[&"bus_speed",  "+bus speed",  "move speed +6 per rank"],
-	[&"addressing", "+addressing", "range x1.03 per rank"],
-	[&"bandwidth",  "+bandwidth",  "pickup radius +6 per rank"],
+	[&"cpu_cycles",    "+CPU cycles",   "attack x1.04 per rank"],
+	[&"draft_control", "Draft Control", "+1 Reroll (odd) / +1 Banish (even)"],
+	[&"memory",        "+memory",       "integrity +8 per rank"],
+	[&"firewall",      "+firewall",     "armor +0.6 per rank"],
+	[&"encryption",    "+encryption",   "defense +6 per rank"],
+	[&"bus_speed",     "+bus speed",    "move speed +6 per rank"],
+	[&"addressing",    "+addressing",   "range x1.03 per rank"],
+	[&"bandwidth",     "+bandwidth",    "pickup radius +6 per rank"],
+	[&"overclock_xp",  "Overclock XP",  "+5% XP gain"],
 ]
 
 var _rows: Array = []

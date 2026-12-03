@@ -148,16 +148,19 @@ static func best_target(targets: Array) -> Target:
 			best = t
 	return best
 
-func place_at(m: Module, exploit_index: int, slot_index: int) -> void:
+func place_at(m: Module, exploit_index: int, slot_index: int, rank_delta: int = 1) -> int:
 	while exploits.size() <= exploit_index:
 		exploits.append(Exploit.new())
 	var ex: Exploit = exploits[exploit_index]
+	var delta := maxi(1, rank_delta)
 	var occupant := ex.at(slot_index)
 	if occupant != null and occupant.module.id == m.id:
-		occupant.rank += 1
-	else:
-		# A displaced module loses its rank: drawn again it re-enters at 1.
-		ex.set_at(slot_index, EquippedModule.new(m))
+		var raw := occupant.rank + delta
+		occupant.rank = mini(raw, m.max_rank)
+		return maxi(0, raw - m.max_rank)
+	# A displaced module loses its rank: drawn again it re-enters at delta (clamped).
+	ex.set_at(slot_index, EquippedModule.new(m, mini(delta, m.max_rank)))
+	return maxi(0, delta - m.max_rank)
 
 ## Resolves where a card would land. Rule 0 (no legal placement) returns NONE,
 ## and the caller offers the card as salvage — the backstop that makes the set
@@ -237,20 +240,18 @@ func matched_recipes() -> Array:
 			out.append([i, r])
 	return out
 
-## Two gates. All three modules must be at max rank — see Exploit.is_fully_ranked.
-##
-## And: fusing a row consumes its trigger, so it can take the board's last
-## unconditionally-firing weapon with it — the deadlock strands_auto_fire was
-## written for, arriving by a different door. A fused module that is itself
-## INTERVAL-triggered replaces what it consumed; one that is not, does not.
+## Three gates: all three modules must reach Exploit.FUSION_MIN_RANK, the row's
+## exact constituent triple must match `fused`, and fusing may not strand the
+## loadout's last unconditionally-firing weapon or duplicate an already-held
+## fused head.
 func can_fuse(exploit_index: int, fused: Module) -> bool:
-	if exploit_index < 0 or exploit_index >= exploits.size():
+	if exploit_index < 0 or exploit_index >= exploits.size() or fused == null:
 		return false
 	var ex: Exploit = exploits[exploit_index]
-	# All three at max rank. A recipe is what three finished modules become, not
-	# a way to skip finishing them — without this, fusing is strictly better than
-	# ranking and the fused weapon becomes an early-game shortcut.
-	if not ex.is_fully_ranked():
+	if not ex.is_fusion_ready():
+		return false
+	var rec := RecipeTable.match_exploit(ex)
+	if rec == null or rec.fused.id != fused.id:
 		return false
 	if holds(fused.id) >= 0:
 		return false

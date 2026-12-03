@@ -2,7 +2,7 @@ extends SceneTree
 
 ## Fusion: the fused head, the recipes, and the mechanics they run on.
 
-const EXPECTED_CHECKS := 61
+const EXPECTED_CHECKS := 94
 
 var failures := 0
 var checks := 0
@@ -30,6 +30,8 @@ func _initialize() -> void:
 	a_fused_module_is_drawable_only_once_held()
 	fusion_demands_three_finished_modules()
 	fusing_is_never_a_downgrade()
+	place_at_multi_rank_and_overflow()
+	card_badge_priority_and_states()
 	near_miss_walks_table_order()
 	print("")
 	if checks != EXPECTED_CHECKS:
@@ -349,8 +351,19 @@ func fusing_may_not_orphan_the_loadout() -> void:
 		lo.can_fuse(0, rec.fused), true)
 
 	var conditional: Module = RecipeTable.by_fused_id()[&"zero_day"].fused
-	_check("but fusing the last interval into an ON_KILL weapon is refused",
+	_check("mismatched fused module is refused on a ready row",
 		lo.can_fuse(0, conditional), false)
+
+	# Even WITH a second interval row, a mismatched fused module is refused.
+	lo.exploits.append(_mk(&"broadcast", &"interval", []))
+	_check("exact recipe match is enforced even with spare auto-fire",
+		lo.can_fuse(0, conditional), false)
+
+	# Matching conditional recipe with NO auto-fire row on the board is refused.
+	var no_auto := Loadout.new()
+	no_auto.exploits = [_maxed(_mk(&"packet", &"on_kill", [&"bitmask"]))]
+	_check("fusing into an ON_KILL weapon with no auto-fire row is refused",
+		no_auto.can_fuse(0, conditional), false)
 
 
 ## A fused module ranks 1->5 like anything else, so it has to be drawable — but
@@ -374,35 +387,44 @@ func a_fused_module_is_drawable_only_once_held() -> void:
 	_check("and it is a rank-up", t[0].action, Loadout.Rule.RANK_UP)
 
 
-## A recipe is what three FINISHED modules become. Without this gate, fusing is
-## strictly better than ranking and the fused weapon is an early-game shortcut
-## rather than the payoff for having maxed a specific triple.
+## Fusion unlocks once every constituent reaches Exploit.FUSION_MIN_RANK (3).
 func fusion_demands_three_finished_modules() -> void:
+	_check("fusion minimum rank constant is 3", Exploit.FUSION_MIN_RANK, 3)
 	var lo := Loadout.new()
 	lo.exploits = [_mk(&"packet", &"interval", [&"fork_bomb"])]
 	var rec: RecipeTable.Recipe = lo.matched_recipes()[0][1]
+	_check("a rank-1 triple is not fusion-ready",
+		lo.exploits[0].is_fusion_ready(), false)
 	_check("a rank-1 triple matches the recipe but cannot fuse",
 		lo.can_fuse(0, rec.fused), false)
 
-	# One short is still short.
+	# Rank 2 across the board (and one module short at rank 2) is still short.
 	for em in lo.exploits[0].equipped():
-		em.rank = em.module.max_rank
-	lo.exploits[0].payloads[0].rank = 4
-	_check("and one module short of max is still refused",
+		em.rank = 3
+	lo.exploits[0].payloads[0].rank = 2
+	_check("one module at rank 2 is not fusion-ready",
+		lo.exploits[0].is_fusion_ready(), false)
+	_check("and one module at rank 2 is refused",
 		lo.can_fuse(0, rec.fused), false)
 
-	lo.exploits[0].payloads[0].rank = T[&"fork_bomb"].max_rank
+	# All three at rank 3: fusion-ready, even though not fully ranked.
+	lo.exploits[0].payloads[0].rank = 3
+	_check("all three at rank 3 is fusion-ready",
+		lo.exploits[0].is_fusion_ready(), true)
+	_check("rank-3 triple is not yet fully ranked",
+		lo.exploits[0].is_fully_ranked(), false)
+	_check("all three at rank 3: allowed to fuse", lo.can_fuse(0, rec.fused), true)
+
+	# All three maxed still passes both gates.
+	for em in lo.exploits[0].equipped():
+		em.rank = em.module.max_rank
+	_check("all three maxed: is_fully_ranked stays true",
+		lo.exploits[0].is_fully_ranked(), true)
 	_check("all three maxed: allowed", lo.can_fuse(0, rec.fused), true)
 
 
-## Fusion consumes three MAXED modules and returns a rank-1 one, so if the fused
-## module is weaker than the triple it ate, the correct play is never to fuse and
-## the whole feature is a trap. Measured at rank 1 — the moment of the trade.
-##
-## The triple's rate is taken with its cadence floored at its VECTOR's base
-## cooldown. An event trigger compounds a large cadence bonus (on_hit at rank 5
-## is 0.62^5 = 0.09x) but cannot sustainably out-fire its own events, so the
-## uncapped number is theoretical. Compare like with like.
+## Fusion consumes three ranked modules and returns a rank-1 one, so every fused
+## weapon must deliver a strict +25% DPS spike over the maxed triple at rank 1.
 func fusing_is_never_a_downgrade() -> void:
 	var worse := []
 	var best_gain := 0.0
@@ -419,8 +441,7 @@ func fusing_is_never_a_downgrade() -> void:
 		fx.vector = EquippedModule.new(rec.fused, 1)
 		var f1 := Compiler.build(fx)
 		var fdps: float = (f1.damage + f1.corruption) / maxf(f1.cooldown, 0.001)
-		# 2% slack: the values are snapped to 0.5 damage, not solved exactly.
-		if fdps < tdps * 0.98:
+		if fdps < tdps * 1.25:
 			worse.append(rec.fused.id)
 
 		var fx5 := Exploit.new()
@@ -428,10 +449,89 @@ func fusing_is_never_a_downgrade() -> void:
 		var f5 := Compiler.build(fx5)
 		best_gain = maxf(best_gain,
 			((f5.damage + f5.corruption) / maxf(f5.cooldown, 0.001)) / maxf(tdps, 0.001))
-	_check("no recipe is a downgrade at the moment of fusing", worse, [])
+	_check("every recipe strictly clears +25% DPS at rank 1", worse, [])
 	# And ranking it is worth doing: the payoff is the five ranks, not the fuse.
 	_check("a maxed fused module beats its triple several times over",
 		best_gain > 3.0, true)
+
+func place_at_multi_rank_and_overflow() -> void:
+	var lo := Loadout.new()
+	lo.start(T[&"packet"])
+	var ov0 := lo.place_at(T[&"interval"], 0, 1, 3)
+	_check("empty slot placement with delta 3 yields zero overflow", ov0, 0)
+	_check("and starts the new module at rank 3", lo.exploits[0].trigger.rank, 3)
+
+	lo.exploits[0].vector.rank = 4
+	var ov1 := lo.place_at(T[&"packet"], 0, 0, 3)
+	_check("ranking a rank-4 module by +3 overflows by 2", ov1, 2)
+	_check("and clamps the module at max_rank",
+		lo.exploits[0].vector.rank, T[&"packet"].max_rank)
+
+	var ov2 := lo.place_at(T[&"fork_bomb"], 0, 2, 0)
+	_check("non-positive rank_delta clamps to 1 with zero overflow", ov2, 0)
+	_check("and places the module at rank 1", lo.exploits[0].payloads[0].rank, 1)
+
+	var ov3 := lo.place_at(T[&"bitmask"], 0, 2, 2)
+	_check("replacing a slot with delta 2 has zero overflow", ov3, 0)
+	_check("and installs the replacement at rank 2", lo.exploits[0].payloads[0].rank, 2)
+
+func card_badge_priority_and_states() -> void:
+	var lo := Loadout.new()
+	lo.start(T[&"packet"])
+	_check("null module yields empty badge", RecipeTable.card_badge(lo, null), {})
+	var frag: Module = RecipeTable.by_fused_id()[&"frag_packet"].fused
+	_check("fused module yields empty badge", RecipeTable.card_badge(lo, frag), {})
+	_check("unrelated card yields empty badge",
+		RecipeTable.card_badge(lo, T[&"keylog"]), {})
+
+	# Progress: 1/3 -> 2/3.
+	var prog := RecipeTable.card_badge(lo, T[&"interval"], 1)
+	_check("1/3 -> 2/3 returns progress badge", prog.get(&"kind", &""), &"progress")
+	_check("progress reports count 2", prog.get(&"count", 0), 2)
+	_check("progress names the recipe", prog.get(&"fused", ""), "frag_packet()")
+
+	# Completes: 2/3 -> 3/3 below rank 3.
+	lo.exploits[0].vector.rank = 3
+	lo.place_at(T[&"interval"], 0, 1, 3)
+	var comp := RecipeTable.card_badge(lo, T[&"fork_bomb"], 1)
+	_check("2/3 -> 3/3 with rank-1 card returns completes",
+		comp.get(&"kind", &""), &"completes")
+	_check("completes reports row 0", comp.get(&"row", -1), 0)
+
+	# Ready via EPIC +3 placing the 3rd module straight at rank 3.
+	var rdy_epic := RecipeTable.card_badge(lo, T[&"fork_bomb"], 3)
+	_check("2/3 -> 3/3 at rank 3 returns ready", rdy_epic.get(&"kind", &""), &"ready")
+
+	# Ready via ranking the 3rd module from 2 -> 3.
+	lo.place_at(T[&"fork_bomb"], 0, 2, 1)
+	_check("ranking 1 -> 2 on an already-complete triple yields empty badge",
+		RecipeTable.card_badge(lo, T[&"fork_bomb"], 1), {})
+	lo.exploits[0].payloads[0].rank = 2
+	var rdy_rank := RecipeTable.card_badge(lo, T[&"fork_bomb"], 1)
+	_check("ranking 2 -> 3 makes the triple ready", rdy_rank.get(&"kind", &""), &"ready")
+
+	# Priority: ready > completes > progress even when progress appears earlier in table.
+	var prio := Loadout.new()
+	var ex0 := Exploit.new()
+	ex0.place(T[&"broadcast"])   # pulse_train is index 1 (progress with interval)
+	var ex1 := Exploit.new()
+	ex1.vector = EquippedModule.new(T[&"packet"], 3)
+	ex1.payloads[0] = EquippedModule.new(T[&"fork_bomb"], 3)  # frag_packet is index 15
+	prio.exploits = [ex0, ex1]
+	var p_ready := RecipeTable.card_badge(prio, T[&"interval"], 3)
+	_check("ready beats earlier-table progress", p_ready.get(&"kind", &""), &"ready")
+	_check("and points to the ready row", p_ready.get(&"row", -1), 1)
+	var p_comp := RecipeTable.card_badge(prio, T[&"interval"], 1)
+	_check("completes beats earlier-table progress", p_comp.get(&"kind", &""), &"completes")
+	_check("and points to the completing row", p_comp.get(&"row", -1), 1)
+
+	# Already-held fused recipe is ignored.
+	var held_ex := Exploit.new()
+	held_ex.vector = EquippedModule.new(frag, 1)
+	prio.exploits.append(held_ex)
+	var after_held := RecipeTable.card_badge(prio, T[&"interval"], 3)
+	_check("already-held fused recipe is skipped so earlier progress wins",
+		after_held.get(&"fused", ""), "pulse_train()")
 
 ## near_miss returns the FIRST single-miss recipe in table order, so the
 ## table's order is load-bearing; pin it.

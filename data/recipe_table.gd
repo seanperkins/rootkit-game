@@ -66,68 +66,68 @@ static func _build() -> Array:
 	return [
 		Recipe.new(&"packet", &"on_kill", &"race_condition",
 			_f(&"hollow_point", "hollow_point()",
-				{&"damage": 49.5, &"projectile_speed": 640.0, &"cooldown": 0.55,
+				{&"damage": 62.0, &"projectile_speed": 640.0, &"cooldown": 0.55,
 				 &"travel": 900.0, &"pierce": 2.0}, V.PACKET, T.ON_KILL)),
 		Recipe.new(&"broadcast", &"interval", &"overclock",
 			_f(&"pulse_train", "pulse_train()",
-				{&"damage": 18.0, &"radius": 150.0, &"cooldown": 0.55},
+				{&"damage": 22.5, &"radius": 150.0, &"cooldown": 0.55},
 				V.BROADCAST, T.INTERVAL)),
 		Recipe.new(&"chain", &"on_hit", &"heap_spray",
 			_f(&"arp_storm", "arp_storm()",
-				{&"damage": 20.5, &"chain_count": 8.0, &"radius": 200.0,
+				{&"damage": 26.0, &"chain_count": 8.0, &"radius": 200.0,
 				 &"cooldown": 0.62}, V.CHAIN, T.ON_HIT, G.FARTHEST)),
 		Recipe.new(&"beam", &"interval", &"buffer_overflow",
 			_f(&"railgun", "railgun()",
-				{&"damage": 49.0, &"pierce": 8.0, &"radius": 420.0,
+				{&"damage": 61.0, &"pierce": 8.0, &"radius": 420.0,
 				 &"cooldown": 0.65}, V.BEAM, T.INTERVAL)),
 		Recipe.new(&"spike", &"on_kill", &"fork_bomb",
 			_f(&"stack_smash", "stack_smash()",
-				{&"damage": 74.5, &"radius": 210.0, &"cooldown": 0.70,
+				{&"damage": 93.5, &"radius": 210.0, &"cooldown": 0.70,
 				 &"execute_below": 0.18}, V.CONE, T.ON_KILL)),
 		Recipe.new(&"broadcast", &"interval", &"tarpit",
 			_f(&"dragnet", "dragnet()",
-				{&"damage": 21.0, &"radius": 380.0, &"cooldown": 1.0,
+				{&"damage": 26.0, &"radius": 380.0, &"cooldown": 1.0,
 				 &"slow_amount": 0.60, &"slow_duration": 2.5},
 				V.BROADCAST, T.INTERVAL, G.NEAREST, [&"slow"])),
 		Recipe.new(&"packet", &"on_kill", &"bitmask",
 			_f(&"zero_day", "zero_day()",
-				{&"damage": 94.5, &"projectile_speed": 900.0, &"cooldown": 1.05,
+				{&"damage": 118.5, &"projectile_speed": 900.0, &"cooldown": 1.05,
 				 &"travel": 1600.0, &"pierce": 6.0, &"homing": 2.6},
 				V.PACKET, T.ON_KILL, G.STRONGEST)),
 		Recipe.new(&"landmine", &"interval", &"corrupt",
 			_f(&"logic_bomb", "logic_bomb()",
-				{&"damage": 42.0, &"corruption": 26.5, &"radius": 190.0,
+				{&"damage": 59.5, &"corruption": 26.5, &"radius": 190.0,
 				 &"cooldown": 1.3}, V.MINE, T.INTERVAL, G.NEAREST,
 				[&"aoe", &"corruption"])),
 		Recipe.new(&"chain", &"on_flip", &"worm",
 			_f(&"botnet_cascade", "botnet_cascade()",
-				{&"damage": 13.0, &"corruption": 14.5, &"chain_count": 10.0,
+				{&"damage": 20.0, &"corruption": 14.5, &"chain_count": 10.0,
 				 &"radius": 220.0, &"cooldown": 0.55}, V.CHAIN, T.ON_FLIP,
 				G.NEAREST, [&"corruption"])),
 		Recipe.new(&"bounce", &"on_hit", &"harden",
 			_f(&"bulkhead", "bulkhead()",
-				{&"damage": 11.0, &"radius": 230.0, &"cooldown": 0.80,
+				{&"damage": 14.0, &"radius": 230.0, &"cooldown": 0.80,
 				 &"knockback": 420.0, &"ward_armor": 3.0, &"ward_duration": 2.5},
 				V.PULSE, T.ON_HIT)),
 		Recipe.new(&"mirror", &"interval", &"nice",
 			_f(&"aegis", "aegis()",
-				{&"damage": 14.5, &"radius": 110.0, &"cooldown": 1.6,
+				{&"damage": 18.5, &"radius": 110.0, &"cooldown": 1.6,
 				 &"orbit_count": 8.0, &"pierce": 3.0, &"ward_clock_speed": 20.0,
 				 &"ward_duration": 1.6}, V.ORBIT, T.INTERVAL)),
 		Recipe.new(&"broadcast", &"interval", &"keylog",
 			_f(&"tar_siphon", "tar_siphon()",
-				{&"damage": 19.0, &"radius": 300.0, &"cooldown": 0.9,
+				{&"damage": 23.5, &"radius": 300.0, &"cooldown": 0.9,
 				 &"slow_amount": 0.65, &"slow_duration": 2.5, &"lifesteal": 0.9},
 				V.BROADCAST, T.INTERVAL, G.NEAREST, [&"slow"])),
 		Recipe.new(&"bounce", &"on_damage_taken", &"sandbox",
 			_f(&"panic_room", "panic_room()",
-				{&"damage": 41.0, &"radius": 280.0, &"cooldown": 0.9,
+				{&"damage": 51.5, &"radius": 280.0, &"cooldown": 0.9,
 				 &"knockback": 620.0, &"ward_defense": 26.0,
 				 &"ward_duration": 3.0, &"burst": 4.0},
 				V.PULSE, T.ON_DAMAGE_TAKEN)),
 		Recipe.new(&"broadcast", &"on_kill", &"checksum",
 			_f(&"redundancy", "redundancy()",
-				{&"damage": 32.5, &"radius": 130.0, &"cooldown": 0.85,
+				{&"damage": 41.0, &"radius": 130.0, &"cooldown": 0.85,
 				 &"shield": 60.0, &"botnet_cap": 6.0, &"botnet_lifetime": 14.0,
 				 &"botnet_damage_ratio": 0.6}, V.BROADCAST, T.ON_KILL)),
 		# 0.42 against a 0.41667 floor — a 0.8% margin, and the one number in
@@ -135,30 +135,30 @@ static func _build() -> Array:
 		# tests/test_fusion.gd so an edit trips a check, not the validator.
 		Recipe.new(&"packet", &"on_hit", &"overclock",
 			_f(&"syn_flood", "syn_flood()",
-				{&"damage": 38.0, &"projectile_speed": 560.0, &"cooldown": 0.42,
+				{&"damage": 47.5, &"projectile_speed": 560.0, &"cooldown": 0.42,
 				 &"travel": 520.0, &"split_count": 3.0}, V.PACKET, T.ON_HIT)),
 		Recipe.new(&"packet", &"interval", &"fork_bomb",
 			_f(&"frag_packet", "frag_packet()",
-				{&"damage": 55.0, &"projectile_speed": 480.0, &"cooldown": 0.55,
+				{&"damage": 69.0, &"projectile_speed": 480.0, &"cooldown": 0.55,
 				 &"travel": 620.0, &"blast_radius": 110.0}, V.PACKET, T.INTERVAL,
 				G.NEAREST, [&"aoe"])),
 		Recipe.new(&"chain", &"interval", &"botnet_expand",
 			_f(&"hivemind", "hivemind()",
-				{&"damage": 19.5, &"chain_count": 5.0, &"radius": 200.0,
+				{&"damage": 24.5, &"chain_count": 5.0, &"radius": 200.0,
 				 &"cooldown": 0.70, &"botnet_cap": 8.0, &"botnet_lifetime": 18.0,
 				 &"botnet_damage_ratio": 0.7}, V.CHAIN, T.INTERVAL)),
 		Recipe.new(&"broadcast", &"on_low_integrity", &"sandbox",
 			_f(&"last_resort", "last_resort()",
-				{&"damage": 67.5, &"radius": 460.0, &"cooldown": 1.2,
+				{&"damage": 84.0, &"radius": 460.0, &"cooldown": 1.2,
 				 &"burst": 6.0, &"ward_defense": 30.0, &"ward_duration": 4.0},
 				V.BROADCAST, T.ON_LOW_INTEGRITY)),
 		Recipe.new(&"beam", &"on_level_up", &"buffer_overflow",
 			_f(&"core_dump", "core_dump()",
-				{&"damage": 67.5, &"pierce": 10.0, &"radius": 460.0,
+				{&"damage": 84.5, &"pierce": 10.0, &"radius": 460.0,
 				 &"cooldown": 0.9, &"burst": 12.0}, V.BEAM, T.ON_LEVEL_UP)),
 		Recipe.new(&"landmine", &"on_kill", &"bitmask",
 			_f(&"minefield", "minefield()",
-				{&"damage": 42.5, &"radius": 170.0, &"cooldown": 0.85,
+				{&"damage": 53.5, &"radius": 170.0, &"cooldown": 0.85,
 				 &"split_count": 3.0, &"pierce": 2.0}, V.MINE, T.ON_KILL,
 				G.NEAREST, [&"aoe"])),
 	]
@@ -203,3 +203,62 @@ static func near_miss(ex: Exploit) -> StringName:
 		if misses == 1:
 			return want
 	return &""
+
+## Pure, deterministic table-order recipe badge lookup for a candidate card `m`
+## placed/ranked with `rank_delta` on `lo`. Priority: ready > completes > progress.
+static func card_badge(lo: Loadout, m: Module, rank_delta: int = 1) -> Dictionary:
+	if lo == null or m == null or m.is_fused:
+		return {}
+	var delta := maxi(1, rank_delta)
+	var targets: Array = lo.legal_targets(m)
+	if targets.is_empty():
+		return {}
+	var best_completes: Dictionary = {}
+	var best_progress: Dictionary = {}
+	for r in all():
+		if m.id != r.vector_id and m.id != r.trigger_id and m.id != r.payload_id:
+			continue
+		if lo.holds(r.fused.id) >= 0:
+			continue
+		var want := [r.vector_id, r.trigger_id, r.payload_id]
+		for t in targets:
+			var row: int = t.exploit
+			if row < 0 or row >= lo.exploits.size():
+				continue
+			var ex: Exploit = lo.exploits[row]
+			if ex.head_is_fused():
+				continue
+			var before_matches := 0
+			var after_matches := 0
+			var after_ready := true
+			for sl in Exploit.SLOT_COUNT:
+				var cur: EquippedModule = ex.at(sl)
+				var want_id: StringName = want[sl]
+				if cur != null and cur.module.id == want_id:
+					before_matches += 1
+				var after_id: StringName = &""
+				var after_rank := 0
+				if sl == t.slot:
+					after_id = m.id
+					if cur != null and cur.module.id == m.id:
+						after_rank = mini(cur.rank + delta, m.max_rank)
+					else:
+						after_rank = mini(delta, m.max_rank)
+				elif cur != null:
+					after_id = cur.module.id
+					after_rank = cur.rank
+				if after_id == want_id:
+					after_matches += 1
+					if after_rank < Exploit.FUSION_MIN_RANK:
+						after_ready = false
+				else:
+					after_ready = false
+			if after_matches == 3 and after_ready:
+				return {&"kind": &"ready", &"fused": r.fused.display_name, &"row": row}
+			if best_completes.is_empty() and before_matches < 3 and after_matches == 3:
+				best_completes = {&"kind": &"completes", &"fused": r.fused.display_name, &"row": row}
+			elif best_progress.is_empty() and before_matches == 1 and after_matches == 2:
+				best_progress = {&"kind": &"progress", &"count": 2, &"fused": r.fused.display_name, &"row": row}
+	if not best_completes.is_empty():
+		return best_completes
+	return best_progress

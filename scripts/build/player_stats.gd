@@ -48,6 +48,7 @@ const BASE := {
 	## build never matures, which is the other half of the attrition above.
 	## `bandwidth` (+6/rank) tops this up rather than being the whole of it.
 	&"pickup_radius": 80.0,
+	&"xp_gain": 1.0,
 }
 
 ## Two entries, not three. `haste` is gone: it multiplied every vector's

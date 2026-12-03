@@ -8,7 +8,8 @@ var finished := {}
 
 const CASES := ["length_matches_duration", "never_clips", "is_deterministic",
 	"ends_at_silence", "crowded_adsr_is_normalised", "bank_covers_every_id",
-	"the_pool_actually_varies", "oscillators_are_band_limited"]
+	"the_pool_actually_varies", "oscillators_are_band_limited",
+	"milestone1_fanfare_events_have_six_distinct_variants"]
 
 func _initialize() -> void:
 	print("ROOTKIT — synth\n")
@@ -20,6 +21,7 @@ func _initialize() -> void:
 	bank_covers_every_id()
 	the_pool_actually_varies()
 	oscillators_are_band_limited()
+	milestone1_fanfare_events_have_six_distinct_variants()
 	print("")
 	for c in CASES:
 		if not finished.has(c):
@@ -174,3 +176,17 @@ func oscillators_are_band_limited() -> void:
 		_check_true("wave %d slews %.3f, under half the naive %.3f"
 			% [wave, worst, naive_worst], worst < naive_worst * 0.5)
 	finished["oscillators_are_band_limited"] = true
+
+func milestone1_fanfare_events_have_six_distinct_variants() -> void:
+	var bank := Synth.build_bank()
+	for id in ["fusion_complete", "card_rare", "card_epic"]:
+		_check_true("Synth.EVENTS includes %s" % id, Synth.EVENTS.has(id))
+		_check_true("bank includes %s" % id, bank.has(id))
+		if bank.has(id):
+			var distinct := []
+			for st in bank[id]:
+				var sig := str(st.data.size()) + ":" + str(hash(st.data))
+				if not distinct.has(sig):
+					distinct.append(sig)
+			_check("%s builds 6 distinct variants" % id, distinct.size(), 6)
+	finished["milestone1_fanfare_events_have_six_distinct_variants"] = true
