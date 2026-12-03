@@ -26,7 +26,8 @@ mkdir -p "$DEST/project"
 # the relay shipped without the Module class it depends on through
 # SaveGame -> ModuleTable. Scenes stay: the import wants the main scene.
 rsync -a --delete --exclude /.godot --exclude /build --exclude /tests --exclude /site \
-  --exclude /docs --exclude /.github --exclude /tools --exclude '*.png' \
+  --exclude /docs --exclude /.github --exclude /tools --exclude /.tmp --exclude /.worktrees \
+  --exclude /audio --exclude '*.png' \
   "$SRC/" "$DEST/project/"
 chown -R rootkit:rootkit "$DEST"
 # Godot's import wants more than the smallest droplet's 458 MB: give it swap.
