@@ -29,6 +29,8 @@ const PREF_RANGES := {
 	"shake": [0.0, 2.0],
 	# Stored as a number so one _num path covers every key; read as a bool.
 	"damage_numbers": [0.0, 1.0],
+	"turbo": [0.0, 1.0],
+	"security_level": [0.0, float(SessionRules.MAX_SECURITY)],
 }
 
 ## STRING preferences, kept apart from the numeric table on purpose: a string
@@ -55,12 +57,13 @@ const PREF_STRINGS := {
 ## impossible to repeat: a player stat has no landing site in the exploit
 ## namespace, so it cannot be quietly delivered as something else.
 const SHEET_EFFECT := {
-	&"memory":       {&"integrity": 8.0},
-	&"firewall":     {&"armor": 0.6},
-	&"encryption":   {&"defense": 6.0},
-	&"bus_speed":    {&"clock_speed": 6.0},
-	&"bandwidth":    {&"pickup_radius": 6.0},
-	&"overclock_xp": {&"xp_gain": 0.05},
+	&"memory":         {&"integrity": 8.0},
+	&"firewall":       {&"armor": 0.6},
+	&"encryption":     {&"defense": 6.0},
+	&"bus_speed":      {&"clock_speed": 6.0},
+	&"bandwidth":      {&"pickup_radius": 6.0},
+	&"overclock_xp":   {&"xp_gain": 0.05},
+	&"branch_predict": {&"crit_chance": 0.025},
 }
 
 const MULT_EFFECT := {
@@ -77,9 +80,11 @@ static func _default() -> Dictionary:
 		"buffs": {
 			"cpu_cycles": 0, "draft_control": 0, "memory": 0, "firewall": 0,
 			"encryption": 0, "bus_speed": 0, "addressing": 0, "bandwidth": 0,
-			"overclock_xp": 0,
+			"overclock_xp": 0, "branch_predict": 0,
 		},
 		"unlocked": [],
+		"discovered_fusions": [],
+		"max_security": 0,
 		"kills": 0,
 		"flips": 0,
 		"prefs": {
@@ -88,6 +93,8 @@ static func _default() -> Dictionary:
 			"volume_music": 0.5,
 			"shake": 1.0,
 			"damage_numbers": 1.0,
+			"turbo": 0.0,
+			"security_level": 0.0,
 			"display_name": "",
 			"program": "operator",
 			"last_address": "127.0.0.1",
@@ -180,6 +187,7 @@ static func _sanitise(d: Dictionary) -> Dictionary:
 	out["salvage"] = clampi(int(_num(d.get("salvage", 0), 0.0)), 0, 1_000_000_000)
 	out["kills"] = maxi(0, int(_num(d.get("kills", 0), 0.0)))
 	out["flips"] = maxi(0, int(_num(d.get("flips", 0), 0.0)))
+	out["max_security"] = clampi(int(_num(d.get("max_security", 0), 0.0)), 0, SessionRules.MAX_SECURITY)
 	out["buffs"] = _sanitise_buffs(d.get("buffs", {}))
 	# The CONTAINER type is guarded before it is indexed, exactly as buffs and
 	# unlocked are. Without it {"prefs": "owned"} makes prefs.get(...) a runtime
@@ -205,6 +213,17 @@ static func _sanitise(d: Dictionary) -> Dictionary:
 			if known.has(StringName(id)):
 				keep.append(String(id))
 		out["unlocked"] = keep
+	var df = d.get("discovered_fusions", [])
+	if typeof(df) == TYPE_ARRAY:
+		var known_fusions := RecipeTable.by_fused_id()
+		var keep_fusions := []
+		for fid in df:
+			if typeof(fid) != TYPE_STRING:
+				continue
+			var s_fid := String(fid)
+			if known_fusions.has(StringName(s_fid)) and not (s_fid in keep_fusions):
+				keep_fusions.append(s_fid)
+		out["discovered_fusions"] = keep_fusions
 	return out
 
 static func prefs() -> Dictionary:
@@ -431,3 +450,30 @@ static func buy(name: StringName) -> bool:
 	d["buffs"][String(name)] = cur + 1
 	save_state()
 	return true
+
+static func record_fusion(fused_id: StringName) -> bool:
+	if not RecipeTable.by_fused_id().has(fused_id):
+		return false
+	var d := load_state()
+	var key := String(fused_id)
+	var list: Array = d["discovered_fusions"]
+	if key in list:
+		return false
+	list.append(key)
+	save_state()
+	return true
+
+static func discovered_fusions() -> Array:
+	return (load_state()["discovered_fusions"] as Array).duplicate()
+
+static func max_security() -> int:
+	return clampi(int(load_state().get("max_security", 0)), 0, SessionRules.MAX_SECURITY)
+
+static func record_win_security(played_level: int) -> int:
+	var d := load_state()
+	var cur: int = clampi(int(d.get("max_security", 0)), 0, SessionRules.MAX_SECURITY)
+	if played_level >= cur and cur < SessionRules.MAX_SECURITY:
+		cur += 1
+		d["max_security"] = cur
+		save_state()
+	return cur

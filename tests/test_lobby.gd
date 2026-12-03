@@ -15,7 +15,8 @@ const CASES := ["host_owns_slot_zero_and_assigns_the_lowest_free",
 	"the_link_column_offers_relay_and_lan",
 	"the_lobby_handshake_survives_a_session_id_it_has_not_learned_yet",
 	"a_high_bit_session_id_round_trips_so_records_are_not_refused",
-	"build_versions_are_part_of_the_handshake"]
+	"build_versions_are_part_of_the_handshake",
+	"turbo_and_security_flow_through_lobby_and_solo"]
 
 func _initialize() -> void:
 	print("ROOTKIT — lobby\n")
@@ -30,6 +31,7 @@ func _initialize() -> void:
 	the_lobby_handshake_survives_a_session_id_it_has_not_learned_yet()
 	a_high_bit_session_id_round_trips_so_records_are_not_refused()
 	build_versions_are_part_of_the_handshake()
+	turbo_and_security_flow_through_lobby_and_solo()
 	await the_link_column_offers_relay_and_lan()
 	print("")
 	for c in CASES:
@@ -296,3 +298,39 @@ func a_high_bit_session_id_round_trips_so_records_are_not_refused() -> void:
 	_check("but a different session id is still refused",
 		Protocol.decode_envelope(input, {"session_id": sid ^ 0x40}).is_empty(), true)
 	finished["a_high_bit_session_id_round_trips_so_records_are_not_refused"] = true
+
+func turbo_and_security_flow_through_lobby_and_solo() -> void:
+	var host := _host()
+	host.lobby_turbo = true
+	host.lobby_security = 3
+	host.admit(_hello("p1"), 5)
+	var preview := host.lobby_descriptor()
+	_check("lobby_descriptor carries host turbo flag", preview["turbo"], true)
+	_check("lobby_descriptor carries host security_level", preview["security_level"], 3)
+	var override_desc := host.lobby_descriptor(false, 1)
+	_check("lobby_descriptor explicit override turbo", override_desc["turbo"], false)
+	_check("lobby_descriptor explicit override security_level",
+		override_desc["security_level"], 1)
+
+	var c := NetworkSession.client_lobby()
+	var M := Protocol.Message
+	var welcome_bytes := Protocol.encode_control(M.WELCOME, 4242, 0,
+		{"descriptor": preview, "slot": 1})
+	var env := Protocol.decode_envelope(welcome_bytes, {"session_id": 0})
+	var decoded := Protocol.decode_control(M.WELCOME, int(env["tick"]), env["body"])
+	_check("WELCOME control message preserves turbo & security_level",
+		c.apply_welcome(decoded), true)
+	_check("client mirrors lobby_turbo from WELCOME", c.lobby_turbo, true)
+	_check("client mirrors lobby_security from WELCOME", c.lobby_security, 3)
+
+	var frozen := host.start()
+	_check("START applies cleanly to client", c.apply_start({"descriptor": frozen, "slot": -1}), true)
+	_check("frozen descriptors match byte-for-byte with turbo & security",
+		c.descriptor == frozen, true)
+
+	var solo := NetworkSession.validate_descriptor(NetworkSession.solo_descriptor(
+		{"slot": 0, "name": "solo", "counters": SaveGame.session_counters()},
+		20260830, "", true, 4))
+	_check("solo_descriptor carries turbo", solo["turbo"], true)
+	_check("solo_descriptor carries security_level", solo["security_level"], 4)
+	finished["turbo_and_security_flow_through_lobby_and_solo"] = true

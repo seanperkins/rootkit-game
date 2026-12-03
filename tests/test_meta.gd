@@ -18,6 +18,7 @@ func _initialize() -> void:
 	derivation_routes_through_counters()
 	clamping()
 	legacy_cooling_migration_and_shop_sync()
+	codex_and_security_progression()
 	bak_recovery()
 	print("")
 	if failures == 0: print("  PASS — all cases")
@@ -38,7 +39,7 @@ func price_curve() -> void:
 	for n in SaveGame.BUFF_MAX:
 		total += SaveGame.buff_price(n)
 	_check("maxing one line costs 1950", total, 1950)
-	_check("all nine lines cost 17550", total * 9, 17550)
+	_check("all ten lines cost 19500", total * 10, 19500)
 
 func buying() -> void:
 	SaveGame.use_fresh_state()
@@ -52,23 +53,27 @@ func buying() -> void:
 	_check("maxed line refuses further purchase", SaveGame.buy(&"draft_control"), false)
 
 ## A buff that does not reach the player or the compiler is a buff that does
-## nothing. Every one of the nine shop lines is asserted POSITIVELY here.
+## nothing. Every one of the ten shop lines is asserted POSITIVELY here.
 func buffs_split_into_sheet_and_mults() -> void:
 	SaveGame.use_fresh_state()
 	var names := ["cpu_cycles", "draft_control", "memory", "firewall",
-		"encryption", "bus_speed", "addressing", "bandwidth", "overclock_xp"]
+		"encryption", "bus_speed", "addressing", "bandwidth", "overclock_xp",
+		"branch_predict"]
 	for name in names:
 		SaveGame.load_state()["buffs"][name] = SaveGame.BUFF_MAX
 
 	var sheet := SaveGame.player_sheet()
-	_check("memory       -> integrity +80",     sheet.get(&"integrity", 0.0), 80.0)
-	_check("firewall     -> armor +6",          sheet.get(&"armor", 0.0), 6.0)
-	_check("encryption   -> defense +60",       sheet.get(&"defense", 0.0), 60.0)
-	_check("bus_speed    -> clock_speed +60",   sheet.get(&"clock_speed", 0.0), 60.0)
-	_check("bandwidth    -> pickup_radius +60", sheet.get(&"pickup_radius", 0.0), 60.0)
-	_check("overclock_xp -> xp_gain +0.50",     sheet.get(&"xp_gain", 0.0), 0.50)
+	_check("memory         -> integrity +80",     sheet.get(&"integrity", 0.0), 80.0)
+	_check("firewall       -> armor +6",          sheet.get(&"armor", 0.0), 6.0)
+	_check("encryption     -> defense +60",       sheet.get(&"defense", 0.0), 60.0)
+	_check("bus_speed      -> clock_speed +60",   sheet.get(&"clock_speed", 0.0), 60.0)
+	_check("bandwidth      -> pickup_radius +60", sheet.get(&"pickup_radius", 0.0), 60.0)
+	_check("overclock_xp   -> xp_gain +0.50",     sheet.get(&"xp_gain", 0.0), 0.50)
+	_check("branch_predict -> crit_chance +0.25", sheet.get(&"crit_chance", 0.0), 0.25)
 	_check("PlayerStats.sheet applies xp_gain delta",
 		PlayerStats.sheet(sheet)[&"xp_gain"], 1.50)
+	_check("PlayerStats.sheet applies crit_chance delta",
+		PlayerStats.sheet(sheet)[&"crit_chance"], 0.33)
 
 	var mult := SaveGame.multipliers()
 	_check("cpu_cycles -> attack +0.40", mult.get(&"attack", 0.0), 0.40)
@@ -81,6 +86,7 @@ func buffs_split_into_sheet_and_mults() -> void:
 	_check("sheet carries no multiplier", sheet.has(&"attack"), false)
 	_check("mults carry no player stat",  mult.has(&"integrity"), false)
 	_check("mults carry no xp_gain",      mult.has(&"xp_gain"), false)
+	_check("mults carry no crit_chance",  mult.has(&"crit_chance"), false)
 
 	# PlayerStats.mults is the converter: the shop stores deltas, the compiler
 	# multiplies by absolutes. Handing it a raw 0.40 would scale damage DOWN.
@@ -174,14 +180,38 @@ func legacy_cooling_migration_and_shop_sync() -> void:
 	var shop_script: Script = load("res://scripts/meta/meta_screen.gd")
 	var shop_buffs: Array = shop_script.BUFFS
 	var default_buffs: Dictionary = SaveGame._default()["buffs"]
-	_check("meta_screen.BUFFS has 9 entries", shop_buffs.size(), 9)
-	_check("SaveGame._default()['buffs'] has 9 entries", default_buffs.size(), 9)
+	_check("meta_screen.BUFFS has 10 entries", shop_buffs.size(), 10)
+	_check("SaveGame._default()['buffs'] has 10 entries", default_buffs.size(), 10)
 	var all_match := true
 	for row in shop_buffs:
 		if not default_buffs.has(String(row[0])):
 			all_match = false
 	_check("every meta_screen.BUFFS id exists in SaveGame._default()['buffs']",
 		all_match, true)
+
+func codex_and_security_progression() -> void:
+	SaveGame.use_fresh_state()
+	_check("unknown fusion id is refused", SaveGame.record_fusion(&"not_a_fusion"), false)
+	_check("valid new fusion records cleanly", SaveGame.record_fusion(&"hollow_point"), true)
+	_check("duplicate fusion returns false", SaveGame.record_fusion(&"hollow_point"), false)
+	_check("second distinct fusion records", SaveGame.record_fusion(&"railgun"), true)
+	SaveGame._cache = {}
+	_check("discovered_fusions persists across reload",
+		SaveGame.discovered_fusions(), ["hollow_point", "railgun"])
+
+	SaveGame.use_fresh_state()
+	_check("max_security starts at 0", SaveGame.max_security(), 0)
+	_check("winning at SEC 0 unlocks SEC 1", SaveGame.record_win_security(0), 1)
+	_check("re-winning at SEC 0 does not unlock SEC 2", SaveGame.record_win_security(0), 1)
+	_check("winning at SEC 1 unlocks SEC 2", SaveGame.record_win_security(1), 2)
+	_check("winning at SEC 2 unlocks SEC 3", SaveGame.record_win_security(2), 3)
+	_check("winning at SEC 3 unlocks SEC 4", SaveGame.record_win_security(3), 4)
+	_check("winning at SEC 4 unlocks SEC 5", SaveGame.record_win_security(4), 5)
+	_check("winning at SEC 5 caps at MAX_SECURITY",
+		SaveGame.record_win_security(5), SessionRules.MAX_SECURITY)
+	SaveGame._cache = {}
+	_check("max_security persists across reload",
+		SaveGame.max_security(), SessionRules.MAX_SECURITY)
 
 ## A truncated write must recover from .bak, not wipe every unlock the player has.
 func bak_recovery() -> void:

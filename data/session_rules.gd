@@ -13,7 +13,8 @@ class_name SessionRules extends RefCounted
 # 7: themed boss state and progressive late-level XP costs.
 # 8: OfferManager rarity/reroll/banish choices, rank-3 fusion and XP scaling.
 # 9: Milestone 2 active-skill input flags and program skill state.
-const PROTOCOL := 9
+# 10: Milestones 3-5 crits/caches/chests, wave theatre/turbo, and security levels.
+const PROTOCOL := 10
 
 ## Longest a player display name may be, in characters. A roster row past this is
 ## rejected by descriptor validation rather than truncated — a hostile peer does
@@ -84,7 +85,8 @@ const SNAPSHOT_MAX := 1 << 20
 # 4: Sentinel captures, Worm.exe regeneration and Root Cause phases.
 # 5: OfferManager state (rarities, rerolls, banishes, in_round) and XP remainder.
 # 6: Milestone 2 active-skill cooldowns, timers, dash vectors, flags and virus aura.
-const SNAPSHOT_VERSION := 6
+# 7: Milestones 3-5 arena caches/pickups/chests, magnet timer, and director events.
+const SNAPSHOT_VERSION := 7
 
 ## A peer that has sent this many packets the codec refused is disconnected.
 ## Twenty, not one: a single corrupt datagram is noise, twenty is a bad actor
@@ -129,3 +131,46 @@ const PUNCH_TIMEOUT_MS := 3000
 const CODE_LENGTH := 6
 ## No 0/O/1/I: a code is read aloud and typed by a friend.
 const CODE_ALPHABET := "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+## Turbo / Quick-Intrusion mode (3-minute subnets, faster wave density & XP).
+const TURBO_SUBNET_SECONDS := 180.0
+const TURBO_RATE_MULT := 1.35
+## Exact integer twentieths added to each XP pickup (+8/20 = +40%).
+const TURBO_XP_BONUS := 8
+const TURBO_MINIBOSS_TIMES := [45.0, 90.0, 130.0, 160.0]
+
+## Security Levels (post-win ascension 1..5). Level 0 is baseline identity.
+const MAX_SECURITY := 5
+const SECURITY_HP_MULTS := [1.0, 1.15, 1.15, 1.25, 1.25, 1.35]
+const SECURITY_RATE_MULTS := [1.0, 1.0, 1.15, 1.15, 1.20, 1.30]
+const SECURITY_SPEED_MULTS := [1.0, 1.0, 1.06, 1.06, 1.10, 1.14]
+const SECURITY_BOSS_HP_MULTS := [1.0, 1.0, 1.0, 1.25, 1.25, 1.40]
+const SECURITY_DMG_MULTS := [1.0, 1.0, 1.0, 1.0, 1.20, 1.30]
+const SECURITY_SALVAGE_MULTS := [1.0, 1.20, 1.40, 1.60, 1.85, 2.25]
+
+static func security_hp_mult(lvl: int) -> float:
+	return float(SECURITY_HP_MULTS[clampi(lvl, 0, MAX_SECURITY)])
+
+static func security_rate_mult(lvl: int) -> float:
+	return float(SECURITY_RATE_MULTS[clampi(lvl, 0, MAX_SECURITY)])
+
+static func security_speed_mult(lvl: int) -> float:
+	return float(SECURITY_SPEED_MULTS[clampi(lvl, 0, MAX_SECURITY)])
+
+static func security_boss_hp_mult(lvl: int) -> float:
+	return float(SECURITY_BOSS_HP_MULTS[clampi(lvl, 0, MAX_SECURITY)])
+
+static func security_dmg_mult(lvl: int) -> float:
+	return float(SECURITY_DMG_MULTS[clampi(lvl, 0, MAX_SECURITY)])
+
+static func security_salvage_mult(lvl: int) -> float:
+	return float(SECURITY_SALVAGE_MULTS[clampi(lvl, 0, MAX_SECURITY)])
+
+static func security_collapse_seconds(lvl: int) -> float:
+	return 60.0 if clampi(lvl, 0, MAX_SECURITY) >= 4 else 75.0
+
+static func security_miniboss_advance(lvl: int) -> float:
+	return 10.0 if clampi(lvl, 0, MAX_SECURITY) >= 3 else 0.0
+
+static func security_cache_count(lvl: int) -> int:
+	return 6 if clampi(lvl, 0, MAX_SECURITY) >= 5 else 10

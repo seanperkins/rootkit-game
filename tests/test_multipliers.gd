@@ -21,6 +21,7 @@ func _initialize() -> void:
 	await attack_reaches_combat()
 	await bus_speed_moves_the_player_not_the_gun()
 	await overclock_xp_scales_xp_gain()
+	await branch_predict_reaches_crit_chance()
 	corruption_scales()
 	exclusions_hold()
 	no_global_touches_cadence()
@@ -88,6 +89,14 @@ func bus_speed_moves_the_player_not_the_gun() -> void:
 
 func overclock_xp_scales_xp_gain() -> void:
 	_clear_buffs()
+	var base_run: Node2D = load("res://scenes/run.tscn").instantiate()
+	root.add_child(base_run)
+	await process_frame
+	base_run.input_override = Vector2.ZERO
+	var base_xp: float = base_run._sheet[base_run.local_slot][&"xp_gain"]
+	base_run.queue_free()
+	await process_frame
+
 	SaveGame.load_state()["buffs"]["overclock_xp"] = 10
 	SaveGame.load_state()["buffs"]["draft_control"] = 10
 	var run: Node2D = load("res://scenes/run.tscn").instantiate()
@@ -98,9 +107,29 @@ func overclock_xp_scales_xp_gain() -> void:
 	run.queue_free()
 	await process_frame
 
-	_check("overclock_xp r10 adds +0.50 to base xp_gain (1.50 total)", xp_gain, 1.50)
+	_check("overclock_xp r10 adds +0.50 to xp_gain (1.60 with Operator passive)",
+		xp_gain, base_xp + 0.50)
 	_check("draft_control does not leak into compiler mults",
 		SaveGame.multipliers().has(&"draft_control"), false)
+	_clear_buffs()
+
+func branch_predict_reaches_crit_chance() -> void:
+	_clear_buffs()
+	SaveGame.load_state()["buffs"]["branch_predict"] = 10
+	var run: Node2D = load("res://scenes/run.tscn").instantiate()
+	root.add_child(run)
+	await process_frame
+	run.input_override = Vector2.ZERO
+	var crit_chance: float = run._sheet[run.local_slot][&"crit_chance"]
+	var crit_mult: float = run._sheet[run.local_slot][&"crit_mult"]
+	run.queue_free()
+	await process_frame
+
+	_check("branch_predict r10 adds +0.25 to base crit_chance (0.33 total)",
+		crit_chance, 0.33)
+	_check("crit_mult remains at base 1.75", crit_mult, 1.75)
+	_check("branch_predict does not leak into compiler mults",
+		SaveGame.multipliers().has(&"branch_predict"), false)
 	_clear_buffs()
 
 ## corruption is a damage type. If attack scaled only damage, the game's headline

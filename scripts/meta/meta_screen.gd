@@ -25,8 +25,9 @@ const BUFFS := [
 	[&"encryption",    "+encryption",   "defense +6 per rank"],
 	[&"bus_speed",     "+bus speed",    "move speed +6 per rank"],
 	[&"addressing",    "+addressing",   "range x1.03 per rank"],
-	[&"bandwidth",     "+bandwidth",    "pickup radius +6 per rank"],
-	[&"overclock_xp",  "Overclock XP",  "+5% XP gain"],
+	[&"bandwidth",      "+bandwidth",     "pickup radius +6 per rank"],
+	[&"overclock_xp",   "Overclock XP",   "+5% XP gain"],
+	[&"branch_predict", "Branch Predict", "+2.5% crit chance"],
 ]
 
 var _rows: Array = []
@@ -42,6 +43,15 @@ var _pages := {}
 var _page_open := ""
 var _version_label: Label
 var _link_start_btn: Button
+var _turbo_btn: Button
+var _sec_btn: Button
+var _codex_btn: Button
+var _link_turbo_btn: Button
+var _link_sec_btn: Button
+var _codex_overlay: Control
+var _codex_title: Label
+var _codex_list: VBoxContainer
+var _codex_back_btn: Button
 
 # ------------------------------------------------------------------- link ---
 #
@@ -102,6 +112,7 @@ func _ready() -> void:
 	_build_link_page()
 
 	add_child(_settings)
+	_build_codex_overlay()
 	_build_update_modal()
 
 	# Updater is the autoload, so it survives the menu -> run scene swap and
@@ -141,7 +152,7 @@ func _build_hub() -> void:
 	centre.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(centre)
 	_hub = VBoxContainer.new()
-	_hub.add_theme_constant_override("separation", 12)
+	_hub.add_theme_constant_override("separation", 8)
 	centre.add_child(_hub)
 
 	var title := _label("ROOTKIT", 30, FG)
@@ -150,7 +161,7 @@ func _build_hub() -> void:
 	var sub := _label("rogue process // corporate network // subnet 01", 14, DIM)
 	sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_hub.add_child(sub)
-	_hub.add_child(_spacer(8))
+	_hub.add_child(_spacer(4))
 	_program_select = OptionButton.new()
 	for name in ProgramTable.NAMES:
 		_program_select.add_item("STARTING PROGRAM / " + name)
@@ -160,6 +171,18 @@ func _build_hub() -> void:
 	_hub.add_child(_program_select)
 	_program_detail = _label(ProgramTable.DETAILS[pi], 14, FG)
 	_hub.add_child(_program_detail)
+
+	var mode_row := HBoxContainer.new()
+	mode_row.add_theme_constant_override("separation", 10)
+	_hub.add_child(mode_row)
+	_turbo_btn = Button.new()
+	_turbo_btn.custom_minimum_size = Vector2(185, 34)
+	_turbo_btn.pressed.connect(_toggle_turbo)
+	mode_row.add_child(_turbo_btn)
+	_sec_btn = Button.new()
+	_sec_btn.custom_minimum_size = Vector2(185, 34)
+	_sec_btn.pressed.connect(_cycle_security)
+	mode_row.add_child(_sec_btn)
 
 	_start_btn = _menu_button("start new run")
 	_start_btn.pressed.connect(_start)
@@ -177,6 +200,10 @@ func _build_hub() -> void:
 	var shop_btn := _menu_button("upgrades")
 	shop_btn.pressed.connect(_open_page.bind("upgrades"))
 	_hub.add_child(shop_btn)
+
+	_codex_btn = _menu_button("CODEX (0/%d)" % RecipeTable.all().size())
+	_codex_btn.pressed.connect(_open_codex)
+	_hub.add_child(_codex_btn)
 
 	var settings_btn := _menu_button("settings")
 	settings_btn.pressed.connect(_settings.open)
@@ -349,6 +376,20 @@ func _build_link_page() -> void:
 	_copy_btn.pressed.connect(func(): DisplayServer.clipboard_set(_transport.code if _transport != null else ""))
 	_link.add_child(_copy_btn)
 
+	# Lobby run modifiers: host sets Turbo and Security Level before START;
+	# clients see the host's frozen values and cannot edit them.
+	var link_mode_row := HBoxContainer.new()
+	link_mode_row.add_theme_constant_override("separation", 10)
+	_link.add_child(link_mode_row)
+	_link_turbo_btn = Button.new()
+	_link_turbo_btn.custom_minimum_size = Vector2(185, 32)
+	_link_turbo_btn.pressed.connect(_toggle_turbo)
+	link_mode_row.add_child(_link_turbo_btn)
+	_link_sec_btn = Button.new()
+	_link_sec_btn.custom_minimum_size = Vector2(185, 32)
+	_link_sec_btn.pressed.connect(_cycle_security)
+	link_mode_row.add_child(_link_sec_btn)
+
 	# The lobby's own start, for a host about to go; solo runs start from the
 	# hub. A client waits for the host, so the button is disabled in
 	# _set_link_buttons.
@@ -358,6 +399,107 @@ func _build_link_page() -> void:
 	_link_start_btn = _menu_button("start session")
 	_link_start_btn.pressed.connect(_start)
 	start_row.add_child(_link_start_btn)
+
+func _build_codex_overlay() -> void:
+	_codex_overlay = Control.new()
+	_codex_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_codex_overlay.visible = false
+	add_child(_codex_overlay)
+	var scrim := ColorRect.new()
+	scrim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	scrim.color = ProjectSettings.get_setting(
+		"rendering/environment/defaults/default_clear_color")
+	_codex_overlay.add_child(scrim)
+	var centre := CenterContainer.new()
+	centre.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_codex_overlay.add_child(centre)
+	var panel := VBoxContainer.new()
+	panel.add_theme_constant_override("separation", 10)
+	centre.add_child(panel)
+
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 16)
+	panel.add_child(header)
+	_codex_title = _label("FUSION CODEX", 18, HOT)
+	_codex_title.custom_minimum_size = Vector2(780, 0)
+	header.add_child(_codex_title)
+	_codex_back_btn = Button.new()
+	_codex_back_btn.text = "  back  "
+	_codex_back_btn.custom_minimum_size = Vector2(140, 34)
+	_codex_back_btn.pressed.connect(_close_codex)
+	header.add_child(_codex_back_btn)
+
+	var scroll := ScrollContainer.new()
+	scroll.custom_minimum_size = Vector2(960, 520)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	panel.add_child(scroll)
+	_codex_list = VBoxContainer.new()
+	_codex_list.add_theme_constant_override("separation", 6)
+	scroll.add_child(_codex_list)
+
+func _open_codex() -> void:
+	_refresh_codex()
+	_codex_overlay.visible = true
+	_codex_back_btn.grab_focus()
+
+func _close_codex() -> void:
+	_codex_overlay.visible = false
+	if _hub.visible and _codex_btn != null:
+		_codex_btn.grab_focus()
+
+func _format_fusion_stats(stats: Dictionary) -> String:
+	var parts := []
+	if stats.has(&"damage"):
+		parts.append("dmg %.1f" % float(stats[&"damage"]))
+	if stats.has(&"cooldown"):
+		parts.append("cd %.2fs" % float(stats[&"cooldown"]))
+	if stats.has(&"radius"):
+		parts.append("rad %.0f" % float(stats[&"radius"]))
+	if stats.has(&"pierce"):
+		parts.append("pierce %d" % int(stats[&"pierce"]))
+	if stats.has(&"chain_count"):
+		parts.append("chain %d" % int(stats[&"chain_count"]))
+	if stats.has(&"corruption"):
+		parts.append("corrupt %.1f" % float(stats[&"corruption"]))
+	if stats.has(&"slow_amount"):
+		parts.append("slow %d%%" % roundi(float(stats[&"slow_amount"]) * 100.0))
+	if stats.has(&"shield"):
+		parts.append("shield %.0f" % float(stats[&"shield"]))
+	if stats.has(&"burst"):
+		parts.append("burst %d" % int(stats[&"burst"]))
+	if stats.has(&"split_count"):
+		parts.append("split %d" % int(stats[&"split_count"]))
+	if stats.has(&"orbit_count"):
+		parts.append("orbit %d" % int(stats[&"orbit_count"]))
+	return " | ".join(parts)
+
+func _refresh_codex() -> void:
+	var recipes := RecipeTable.all()
+	var discovered := SaveGame.discovered_fusions()
+	if _codex_btn != null:
+		_codex_btn.text = "  CODEX (%d/%d)  " % [discovered.size(), recipes.size()]
+	if _codex_title != null:
+		_codex_title.text = "FUSION CODEX  ::  %d / %d DISCOVERED" % [
+			discovered.size(), recipes.size()]
+	if _codex_list == null:
+		return
+	for c in _codex_list.get_children():
+		_codex_list.remove_child(c)
+		c.queue_free()
+	for r in recipes:
+		var unlocked := String(r.fused.id) in discovered
+		var line := ""
+		if unlocked:
+			line = "[X] %-18s  %s + %s + %s   ::   %s" % [
+				r.fused.display_name,
+				String(r.vector_id), String(r.trigger_id), String(r.payload_id),
+				_format_fusion_stats(r.fused.stats)]
+		else:
+			line = "[ ] ??? [LOCKED]       hint: %s + ??? + ???" % String(r.vector_id)
+		var lbl := _label(line, 13, FG if unlocked else DIM)
+		lbl.custom_minimum_size = Vector2(940, 0)
+		lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		_codex_list.add_child(lbl)
 
 ## The update modal: a scrimmed panel over the menu. On the MENU an update is
 ## loud — a pending version is game-changing enough to interrupt the hub. In a
@@ -448,9 +590,73 @@ func _quit() -> void:
 func _menu_button(text: String) -> Button:
 	var b := Button.new()
 	b.text = "  %s  " % text
-	b.custom_minimum_size = Vector2(380, 46)
+	b.custom_minimum_size = Vector2(380, 40)
 	b.add_theme_font_size_override("font_size", 16)
 	return b
+
+func _selected_turbo() -> bool:
+	return float(SaveGame.prefs().get("turbo", 0.0)) >= 0.5
+
+func _selected_security() -> int:
+	return clampi(int(round(float(SaveGame.prefs().get("security_level", 0.0)))),
+		0, SaveGame.max_security())
+
+func _toggle_turbo() -> void:
+	if _session != null and _session.role == NetworkSession.Role.CLIENT:
+		return
+	var next := not _selected_turbo()
+	SaveGame.set_pref("turbo", 1.0 if next else 0.0)
+	SaveGame.save_state()
+	if _session != null and _session.role == NetworkSession.Role.HOST:
+		_session.lobby_turbo = next
+		if _transport != null:
+			_broadcast_welcome(-1)
+	_refresh_mode_controls()
+
+func _select_security(level: int) -> void:
+	if _session != null and _session.role == NetworkSession.Role.CLIENT:
+		return
+	var clamped := clampi(level, 0, SaveGame.max_security())
+	SaveGame.set_pref("security_level", float(clamped))
+	SaveGame.save_state()
+	if _session != null and _session.role == NetworkSession.Role.HOST:
+		_session.lobby_security = clamped
+		if _transport != null:
+			_broadcast_welcome(-1)
+	_refresh_mode_controls()
+
+func _cycle_security() -> void:
+	var cap := SaveGame.max_security()
+	if cap <= 0:
+		_select_security(0)
+		return
+	_select_security((_selected_security() + 1) % (cap + 1))
+
+func _refresh_mode_controls() -> void:
+	var is_client := _session != null and _session.role == NetworkSession.Role.CLIENT
+	var turbo := _session.lobby_turbo if is_client else _selected_turbo()
+	var sec := _session.lobby_security if is_client else _selected_security()
+	var max_sec := SaveGame.max_security()
+	var turbo_text := "TURBO: ON (3m)" if turbo else "TURBO: OFF (5m)"
+	var sec_text := "SEC %d" % sec if max_sec <= 0 else "SEC %d / %d" % [sec, max_sec]
+	var sec_tip := "Win a run to unlock Security Level 1" if max_sec <= 0 \
+		else "Cycle Security Level (0..%d)" % max_sec
+	for btn in [_turbo_btn, _link_turbo_btn]:
+		if btn != null:
+			btn.text = turbo_text
+			btn.disabled = is_client
+	for btn in [_sec_btn, _link_sec_btn]:
+		if btn != null:
+			btn.text = sec_text
+			btn.tooltip_text = sec_tip
+			btn.disabled = is_client or max_sec <= 0
+
+func _solo_descriptor() -> Dictionary:
+	var rng := RandomNumberGenerator.new()
+	rng.randomize()
+	return NetworkSession.validate_descriptor(
+		NetworkSession.solo_descriptor(_profile(), rng.randi(), _build(),
+			_selected_turbo(), _selected_security()))
 
 ## Six characters from the code alphabet route through the relay; anything
 ## else is a direct address.
@@ -544,7 +750,8 @@ func _start_hosting(relay: bool) -> void:
 	var rng := RandomNumberGenerator.new()
 	rng.randomize()
 	_session = NetworkSession.host_lobby(profile, rng.randi() | 1, rng.randi(),
-		_delay_for(relay), SessionRules.CHOICE_TIMEOUT_TICKS, _build())
+		_delay_for(relay), SessionRules.CHOICE_TIMEOUT_TICKS, _build(),
+		_selected_turbo(), _selected_security())
 	_transport = Transport.new()
 	add_child(_transport)
 	var err: Error
@@ -639,6 +846,7 @@ func _set_link_buttons(linked: bool) -> void:
 	_start_btn.disabled = linked and _session.role != NetworkSession.Role.HOST
 	if _link_start_btn != null:
 		_link_start_btn.disabled = linked and _session.role != NetworkSession.Role.HOST
+	_refresh_mode_controls()
 
 ## A client is connected to the host: introduce this profile.
 func _on_connected_to_host(_id: int) -> void:
@@ -732,6 +940,7 @@ func _handle(kind: int, body: Dictionary, peer: int) -> void:
 				_link_status.text = "in the lobby as slot %d — waiting for the host to start" \
 					% _session.local_slot
 				_refresh_players()
+				_refresh_mode_controls()
 			elif _session.reject_reason == "version":
 				_leave()
 				_link_status.text = "the host is running v%s — you are on v%s; update to play together" \
@@ -863,6 +1072,8 @@ func _refresh() -> void:
 	lines.append("  %d of %d unlocked%s" % [have_n, ModuleTable.LOCKED.size(),
 		"   (+%d more locked)" % hidden if hidden > 0 else ""])
 	_status.text = "\n".join(lines)
+	_refresh_mode_controls()
+	_refresh_codex()
 
 func _pips(n: int) -> String:
 	return "[" + "#".repeat(n) + ".".repeat(SaveGame.BUFF_MAX - n) + "]"
@@ -875,10 +1086,22 @@ func _buy(id: StringName) -> void:
 ## to every peer and go; as client, nothing — the host starts.
 func _start() -> void:
 	if _transport == null or _session == null:
-		get_tree().change_scene_to_file("res://scenes/run.tscn")
+		var solo := NetworkSession.create(_solo_descriptor(), 0, NetworkSession.Role.SOLO)
+		var run: Node2D = load("res://scenes/run.tscn").instantiate()
+		run.configure_session(solo)
+		var tree := get_tree()
+		tree.root.add_child(run)
+		var old := tree.current_scene
+		tree.current_scene = run
+		if old != null:
+			old.queue_free()
+		elif is_inside_tree():
+			queue_free()
 		return
 	if _session.role != NetworkSession.Role.HOST:
 		return
+	_session.lobby_turbo = _selected_turbo()
+	_session.lobby_security = _selected_security()
 	var desc := _session.start()
 	if desc.is_empty():
 		_link_status.text = "the lobby could not be frozen into a session"
@@ -896,6 +1119,8 @@ func _input(e: InputEvent) -> void:
 func _dismiss_top() -> void:
 	if _update_modal.visible:
 		_update_modal.visible = false
+	elif _codex_overlay != null and _codex_overlay.visible:
+		_close_codex()
 	elif _settings.visible:
 		_settings.close()
 	elif _page_open != "":

@@ -8,7 +8,7 @@ class_name EnemyTable extends RefCounted
 ## Every enemy used to move identically — normalise toward the player, add a
 ## separation force — so type changed HP, speed and contact damage and nothing
 ## else. One tactical question with one answer, which was "kite away".
-enum Behaviour { CHASE, CHARGER, FLANKER, SUPPORT, AMBUSHER, RANGED }
+enum Behaviour { CHASE, CHARGER, FLANKER, SUPPORT, AMBUSHER, RANGED, COURIER }
 
 class EnemyType extends RefCounted:
 	var id: StringName
@@ -61,6 +61,7 @@ static func all() -> Array:
 		EnemyType.new(&"root_cause", 3, Color(1.00, 0.25, 0.85), 550.0, 46.0, 1e18, 22.0, 0, Behaviour.AMBUSHER),
 		EnemyType.new(&"sentinel_array", 18, Color(0.30, 0.85, 1.00), 550.0, 50.0, 1e18, 22.0, 0),
 		EnemyType.new(&"worm_exe_segment", 19, Color(0.65, 1.00, 0.35), 80.0, 105.0, 1e18, 18.0, 0),
+		EnemyType.new(&"data_courier", 15, Color(1.9, 1.55, 0.25), 45.0, 145.0, 1e18, 0.0, 10, Behaviour.COURIER),
 	]
 
 const BOSS_IDS := [&"sentinel_array", &"worm_exe_segment", &"root_cause"]

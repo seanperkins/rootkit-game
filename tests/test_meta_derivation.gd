@@ -11,7 +11,9 @@ var finished := {}
 
 const CASES := ["descriptor_is_peer_independent", "derivation_follows_counters",
 	"validation_rejects_the_hostile", "counters_are_sanitised",
-	"solo_descriptor_is_offline", "program_table_registries_and_sheet"]
+	"solo_descriptor_is_offline", "program_table_registries_and_sheet",
+	"descriptor_turbo_security_and_session_rules",
+	"spawn_director_events_turbo_and_courier"]
 
 func _initialize() -> void:
 	print("ROOTKIT — session descriptor derivation\n")
@@ -22,6 +24,8 @@ func _initialize() -> void:
 	counters_are_sanitised()
 	solo_descriptor_is_offline()
 	program_table_registries_and_sheet()
+	descriptor_turbo_security_and_session_rules()
+	spawn_director_events_turbo_and_courier()
 	print("")
 	for c in CASES:
 		if not finished.has(c):
@@ -231,3 +235,134 @@ func program_table_registries_and_sheet() -> void:
 	_check_true("ghost apply_sheet leaves xp_gain at baseline",
 		absf(float(ghost_sheet[&"xp_gain"]) - float(PlayerStats.BASE[&"xp_gain"])) < 1e-5)
 	finished["program_table_registries_and_sheet"] = true
+
+func descriptor_turbo_security_and_session_rules() -> void:
+	# Omitted turbo and security_level default cleanly for backwards compat.
+	var base := NetworkSession.validate_descriptor(_raw([_row_a()]))
+	_check("omitted turbo defaults to false", base["turbo"], false)
+	_check("omitted security_level defaults to 0", base["security_level"], 0)
+
+	# Valid explicit values pass.
+	var ok_raw := _raw([_row_a()])
+	ok_raw["turbo"] = true
+	ok_raw["security_level"] = SessionRules.MAX_SECURITY
+	var ok := NetworkSession.validate_descriptor(ok_raw)
+	_check("explicit turbo true validates", ok.get("turbo", false), true)
+	_check("explicit max security_level validates",
+		ok.get("security_level", -1), SessionRules.MAX_SECURITY)
+
+	# Hostile turbo types are rejected.
+	for bad_t in [1, "true", null, 1.0, []]:
+		var r := _raw([_row_a()])
+		r["turbo"] = bad_t
+		_check("non-bool turbo %s is rejected" % str(bad_t),
+			NetworkSession.validate_descriptor(r).is_empty(), true)
+
+	# Hostile or out-of-range security_level values are rejected.
+	for bad_s in [-1, SessionRules.MAX_SECURITY + 1, 1.5, "2", null, true, INF]:
+		var r := _raw([_row_a()])
+		r["security_level"] = bad_s
+		_check("bad security_level %s is rejected" % str(bad_s),
+			NetworkSession.validate_descriptor(r).is_empty(), true)
+
+	# SessionRules Turbo & Security Level constants / pure helpers.
+	_check("TURBO_SUBNET_SECONDS is 180", SessionRules.TURBO_SUBNET_SECONDS, 180.0)
+	_check("TURBO_RATE_MULT is 1.35", SessionRules.TURBO_RATE_MULT, 1.35)
+	_check("TURBO_XP_BONUS is 8", SessionRules.TURBO_XP_BONUS, 8)
+	_check("TURBO_MINIBOSS_TIMES", SessionRules.TURBO_MINIBOSS_TIMES, [45.0, 90.0, 130.0, 160.0])
+	_check("MAX_SECURITY is 5", SessionRules.MAX_SECURITY, 5)
+	var hp_want := [1.0, 1.15, 1.15, 1.25, 1.25, 1.35]
+	var rate_want := [1.0, 1.0, 1.15, 1.15, 1.20, 1.30]
+	var spd_want := [1.0, 1.0, 1.06, 1.06, 1.10, 1.14]
+	var boss_want := [1.0, 1.0, 1.0, 1.25, 1.25, 1.40]
+	var dmg_want := [1.0, 1.0, 1.0, 1.0, 1.20, 1.30]
+	var salv_want := [1.0, 1.20, 1.40, 1.60, 1.85, 2.25]
+	for lvl in range(0, 6):
+		_check("sec %d hp_mult" % lvl, SessionRules.security_hp_mult(lvl), hp_want[lvl])
+		_check("sec %d rate_mult" % lvl, SessionRules.security_rate_mult(lvl), rate_want[lvl])
+		_check("sec %d speed_mult" % lvl, SessionRules.security_speed_mult(lvl), spd_want[lvl])
+		_check("sec %d boss_hp_mult" % lvl, SessionRules.security_boss_hp_mult(lvl), boss_want[lvl])
+		_check("sec %d dmg_mult" % lvl, SessionRules.security_dmg_mult(lvl), dmg_want[lvl])
+		_check("sec %d salvage_mult" % lvl, SessionRules.security_salvage_mult(lvl), salv_want[lvl])
+	_check("sec 3 collapse_seconds is 75", SessionRules.security_collapse_seconds(3), 75.0)
+	_check("sec 4 collapse_seconds is 60", SessionRules.security_collapse_seconds(4), 60.0)
+	_check("sec 2 miniboss_advance is 0", SessionRules.security_miniboss_advance(2), 0.0)
+	_check("sec 3 miniboss_advance is 10", SessionRules.security_miniboss_advance(3), 10.0)
+	_check("sec 4 cache_count is 10", SessionRules.security_cache_count(4), 10)
+	_check("sec 5 cache_count is 6", SessionRules.security_cache_count(5), 6)
+	_check("out-of-range negative security clamps to 0",
+		SessionRules.security_hp_mult(-5), 1.0)
+	_check("out-of-range high security clamps to MAX_SECURITY",
+		SessionRules.security_salvage_mult(99), 2.25)
+	finished["descriptor_turbo_security_and_session_rules"] = true
+
+func spawn_director_events_turbo_and_courier() -> void:
+	# EnemyTable data_courier at row 15 without shifting bosses.
+	var rows := EnemyTable.all()
+	_check("data_courier is appended at row 15", EnemyTable.index_of(&"data_courier"), 15)
+	var courier = rows[15]
+	_check("data_courier behaviour is COURIER", courier.behaviour, EnemyTable.Behaviour.COURIER)
+	_check("data_courier integrity is 45", courier.integrity, 45.0)
+	_check("data_courier speed is 145", courier.speed, 145.0)
+	_check("data_courier contact_damage is 0", courier.contact_damage, 0.0)
+	_check("data_courier shard_value is 10", courier.shard_value, 10)
+	_check("subnet 1 boss unchanged", rows[EnemyTable.boss_index(1)].id, &"sentinel_array")
+	_check("subnet 2 boss unchanged", rows[EnemyTable.boss_index(2)].id, &"worm_exe_segment")
+	_check("subnet 3 boss unchanged", rows[EnemyTable.boss_index(3)].id, &"root_cause")
+
+	# Standard mode SpawnDirector.step_events
+	var d := SpawnDirector.new()
+	d.elapsed = 64.9
+	_check("standard: no events before 65s", d.step_events(false).size(), 0)
+	d.elapsed = 65.0
+	_check("standard: RING fires at 65s", Array(d.step_events(false)), [SpawnDirector.EventKind.RING])
+	_check("standard: RING fires once", d.step_events(false).size(), 0)
+	d.elapsed = 110.0
+	_check("standard: COURIER fires at 110s",
+		Array(d.step_events(false)), [SpawnDirector.EventKind.COURIER])
+	d.elapsed = 155.0
+	_check("standard: STAMPEDE fires at 155s",
+		Array(d.step_events(false)), [SpawnDirector.EventKind.STAMPEDE])
+	_check("standard: boss does not spawn at 180s", d.should_spawn_boss(false), false)
+	d.elapsed = 180.0
+	_check("standard: still no boss at 180s", d.should_spawn_boss(false), false)
+	d.elapsed = 300.0
+	_check("standard: boss spawns at 300s", d.should_spawn_boss(false), true)
+
+	# Reset rearms all event flags.
+	d.reset()
+	_check("reset clears ring_done", d.ring_done, false)
+	_check("reset clears courier_done", d.courier_done, false)
+	_check("reset clears stampede_done", d.stampede_done, false)
+
+	# Jumped-past clock fires nothing.
+	d.elapsed = 999.0
+	_check("jumped clock fires no set-piece events", d.step_events(false).size(), 0)
+
+	# Turbo mode SpawnDirector events, minibosses, and boss timing.
+	d.reset()
+	d.elapsed = 39.9
+	_check("turbo: no events before 40s", d.step_events(true).size(), 0)
+	d.elapsed = 40.0
+	_check("turbo: RING fires at 40s", Array(d.step_events(true)), [SpawnDirector.EventKind.RING])
+	d.elapsed = 65.0
+	_check("turbo: COURIER fires at 65s",
+		Array(d.step_events(true)), [SpawnDirector.EventKind.COURIER])
+	d.elapsed = 95.0
+	_check("turbo: STAMPEDE fires at 95s",
+		Array(d.step_events(true)), [SpawnDirector.EventKind.STAMPEDE])
+	d.elapsed = 179.9
+	_check("turbo: no boss before 180s", d.should_spawn_boss(true), false)
+	d.elapsed = 180.0
+	_check("turbo: boss spawns at 180s", d.should_spawn_boss(true), true)
+
+	var dt_dir := SpawnDirector.new()
+	var turbo_mbs := []
+	var t := 0.0
+	while t < SessionRules.TURBO_SUBNET_SECONDS:
+		for idx in dt_dir.due_minibosses(1.0 / 60.0, 0.0, true):
+			turbo_mbs.append(roundi(dt_dir.elapsed))
+		dt_dir.elapsed += 1.0 / 60.0
+		t += 1.0 / 60.0
+	_check("turbo spawns 4 minibosses at 45/90/130/160", turbo_mbs, [45, 90, 130, 160])
+	finished["spawn_director_events_turbo_and_courier"] = true

@@ -214,12 +214,15 @@ var lobby_timeout := SessionRules.CHOICE_TIMEOUT_TICKS
 ## into the descriptor so every peer inherits it; a HELLO naming a different
 ## value is refused before it gets a slot.
 var lobby_version := ""
+var lobby_turbo: bool = false
+var lobby_security: int = 0
 
 ## Open a lobby as host: this profile takes slot 0.
 static func host_lobby(profile: Dictionary, session_id: int, seed_value: int,
 		delay: int = SessionRules.DEFAULT_DELAY,
 		timeout: int = SessionRules.CHOICE_TIMEOUT_TICKS,
-		version: String = "") -> NetworkSession:
+		version: String = "", turbo: bool = false,
+		security_level: int = 0) -> NetworkSession:
 	var s := NetworkSession.new()
 	s.role = Role.HOST
 	s.local_slot = 0
@@ -228,6 +231,8 @@ static func host_lobby(profile: Dictionary, session_id: int, seed_value: int,
 	s.lobby_delay = clampi(delay, 0, SessionRules.DEFAULT_DELAY + 4)
 	s.lobby_timeout = maxi(0, timeout)
 	s.lobby_version = version
+	s.lobby_turbo = turbo
+	s.lobby_security = clampi(security_level, 0, SessionRules.MAX_SECURITY)
 	s.lobby_rows = [_sanitise_profile(profile, 0)]
 	return s
 
@@ -299,13 +304,17 @@ func remove_peer(peer: int) -> void:
 ## The descriptor the current lobby would freeze into. The delay is derived
 ## HERE, not in start(), so a WELCOME preview already carries the value the
 ## freeze will name.
-func lobby_descriptor() -> Dictionary:
+func lobby_descriptor(turbo = null, security_level: int = -1) -> Dictionary:
+	var use_turbo: bool = lobby_turbo if turbo == null else bool(turbo)
+	var use_sec: int = lobby_security if security_level < 0 else security_level
 	return validate_descriptor({
 		"protocol": SessionRules.PROTOCOL, "session_id": lobby_session_id,
 		"seed": lobby_seed,
 		"delay": _starting_delay(lobby_delay, lobby_rows.size()),
 		"choice_timeout": lobby_timeout,
 		"version": lobby_version,
+		"turbo": use_turbo,
+		"security_level": clampi(use_sec, 0, SessionRules.MAX_SECURITY),
 		"roster": lobby_rows.duplicate(true)})
 
 ## The starting input delay: the lobby's mode constant scaled to the live
@@ -343,6 +352,8 @@ func apply_welcome(body: Dictionary) -> bool:
 	descriptor = desc
 	lobby_rows = (desc["roster"] as Array).duplicate(true)
 	lobby_session_id = int(desc["session_id"])
+	lobby_turbo = bool(desc.get("turbo", false))
+	lobby_security = clampi(int(desc.get("security_level", 0)), 0, SessionRules.MAX_SECURITY)
 	var slot := int(body.get("slot", -1))
 	if slot >= 0:
 		local_slot = slot
@@ -361,6 +372,8 @@ func apply_start(body: Dictionary) -> bool:
 		reject_reason = "version"
 		return false
 	descriptor = desc
+	lobby_turbo = bool(desc.get("turbo", false))
+	lobby_security = clampi(int(desc.get("security_level", 0)), 0, SessionRules.MAX_SECURITY)
 	if profile(local_slot).is_empty():
 		return false
 	started = true
@@ -382,7 +395,8 @@ static func create(desc: Dictionary, slot: int, role_value: int) -> NetworkSessi
 ## has no delay (its own record is always present), and offers never time out
 ## because there is no one else to wait on.
 static func solo_descriptor(profile: Dictionary, seed: int,
-		version: String = "") -> Dictionary:
+		version: String = "", turbo: bool = false,
+		security_level: int = 0) -> Dictionary:
 	return {
 		"protocol": SessionRules.PROTOCOL,
 		"session_id": 0,
@@ -390,6 +404,8 @@ static func solo_descriptor(profile: Dictionary, seed: int,
 		"delay": 0,
 		"choice_timeout": 0,
 		"version": version,
+		"turbo": turbo,
+		"security_level": clampi(security_level, 0, SessionRules.MAX_SECURITY),
 		"roster": [_sanitise_profile(profile, 0)],
 	}
 
@@ -417,6 +433,20 @@ static func validate_descriptor(raw) -> Dictionary:
 	var version = raw.get("version", "")
 	if typeof(version) != TYPE_STRING or version.length() > SessionRules.VERSION_MAX:
 		return {}
+	var turbo := false
+	if raw.has("turbo"):
+		var t_raw = raw["turbo"]
+		if typeof(t_raw) != TYPE_BOOL:
+			return {}
+		turbo = t_raw
+	var security_level := 0
+	if raw.has("security_level"):
+		var s_raw = raw["security_level"]
+		if typeof(s_raw) != TYPE_INT:
+			return {}
+		if s_raw < 0 or s_raw > SessionRules.MAX_SECURITY:
+			return {}
+		security_level = s_raw
 	var roster = raw.get("roster", null)
 	if typeof(roster) != TYPE_ARRAY:
 		return {}
@@ -449,6 +479,8 @@ static func validate_descriptor(raw) -> Dictionary:
 		"delay": delay,
 		"choice_timeout": timeout,
 		"version": version,
+		"turbo": turbo,
+		"security_level": security_level,
 		"roster": clean_roster,
 	}
 

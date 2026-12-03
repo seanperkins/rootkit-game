@@ -16,7 +16,8 @@ const CASES := ["defaults_are_sane", "out_of_range_clamps",
 	"a_hostile_version_does_not_discard_the_save",
 	"scalars_survive_hostile_values", "a_v2_file_loads_with_default_prefs",
 	"set_pref_rejects_non_finite", "a_round_trip_preserves_what_was_set",
-	"legacy_cooling_migrates_to_draft_control"]
+	"legacy_cooling_migrates_to_draft_control",
+	"turbo_security_and_codex_hostile_sanitisation"]
 
 func _initialize() -> void:
 	print("ROOTKIT — prefs\n")
@@ -31,6 +32,7 @@ func _initialize() -> void:
 	set_pref_rejects_non_finite()
 	a_round_trip_preserves_what_was_set()
 	legacy_cooling_migrates_to_draft_control()
+	turbo_security_and_codex_hostile_sanitisation()
 	print("")
 	for c in CASES:
 		if not finished.has(c):
@@ -185,6 +187,46 @@ func legacy_cooling_migrates_to_draft_control() -> void:
 		c["buffs"].get("draft_control", -1), 4)
 	_check("sanitise_session_counters drops cooling",
 		c["buffs"].has("cooling"), false)
-	_check("sanitise_session_counters keeps all 9 buffs",
-		c["buffs"].size(), 9)
+	_check("sanitise_session_counters keeps all 10 buffs",
+		c["buffs"].size(), 10)
+	_check("branch_predict defaults to zero",
+		c["buffs"].get("branch_predict", -1), 0)
 	finished["legacy_cooling_migrates_to_draft_control"] = true
+
+func turbo_security_and_codex_hostile_sanitisation() -> void:
+	SaveGame.use_fresh_state()
+	_check("turbo pref defaults to 0.0", SaveGame.prefs()["turbo"], 0.0)
+	_check("security_level pref defaults to 0.0", SaveGame.prefs()["security_level"], 0.0)
+	_check("max_security defaults to 0", SaveGame.max_security(), 0)
+	_check("discovered_fusions defaults empty", SaveGame.discovered_fusions(), [])
+
+	var clamped := _load_raw('{"version":3,"max_security":99,' +
+		'"prefs":{"turbo":9.0,"security_level":42.0},' +
+		'"discovered_fusions":["hollow_point","hollow_point","bogus",123,null,"railgun","../etc"]}')
+	_check("max_security clamps to MAX_SECURITY", clamped["max_security"], SessionRules.MAX_SECURITY)
+	_check("turbo clamps to 1.0", clamped["prefs"]["turbo"], 1.0)
+	_check("security_level clamps to MAX_SECURITY",
+		clamped["prefs"]["security_level"], float(SessionRules.MAX_SECURITY))
+	_check("discovered_fusions keeps unique valid fused ids only",
+		clamped["discovered_fusions"], ["hollow_point", "railgun"])
+
+	var hostile := _load_raw('{"version":3,"max_security":{"bad":1},' +
+		'"prefs":{"turbo":-5.0,"security_level":-3.0},' +
+		'"discovered_fusions":"not_an_array"}')
+	_check("hostile max_security falls back to 0", hostile["max_security"], 0)
+	_check("negative turbo clamps to 0.0", hostile["prefs"]["turbo"], 0.0)
+	_check("negative security_level clamps to 0.0", hostile["prefs"]["security_level"], 0.0)
+	_check("non-array discovered_fusions falls back to []", hostile["discovered_fusions"], [])
+
+	SaveGame.use_fresh_state()
+	SaveGame.set_pref("turbo", NAN)
+	SaveGame.set_pref("security_level", INF)
+	_check("NAN turbo falls back to default", SaveGame.prefs()["turbo"], 0.0)
+	_check("INF security_level falls back to default", SaveGame.prefs()["security_level"], 0.0)
+	SaveGame.set_pref("turbo", 1.0)
+	SaveGame.set_pref("security_level", 3.0)
+	SaveGame.save_state()
+	SaveGame._cache = {}
+	_check("turbo round-trips", SaveGame.prefs()["turbo"], 1.0)
+	_check("security_level round-trips", SaveGame.prefs()["security_level"], 3.0)
+	finished["turbo_security_and_codex_hostile_sanitisation"] = true

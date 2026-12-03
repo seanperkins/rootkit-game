@@ -49,6 +49,8 @@ const BASE := {
 	## `bandwidth` (+6/rank) tops this up rather than being the whole of it.
 	&"pickup_radius": 80.0,
 	&"xp_gain": 1.0,
+	&"crit_chance": 0.08,
+	&"crit_mult": 1.75,
 }
 
 ## Two entries, not three. `haste` is gone: it multiplied every vector's

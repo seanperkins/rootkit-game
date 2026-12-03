@@ -10,7 +10,7 @@ extends SceneTree
 ## readable headlessly, so the check that actually matters is automatable and
 ## nobody has to remember to look.
 
-const EXPECTED_CHECKS := 46
+const EXPECTED_CHECKS := 62
 
 var failures := 0
 var checks := 0
@@ -102,7 +102,27 @@ func fits_the_viewport() -> void:
 	_check("the multiplayer button exists", _find(main, "Button", "multiplayer") != null, true)
 	_check("the upgrades button exists", _find(main, "Button", "upgrades") != null, true)
 	_check("the settings button exists", _find(main, "Button", "settings") != null, true)
-	_check("the exit button exists", _find(main, "Button", "exit") != null, true)
+	var exit_btn: Node = _find(main, "Button", "exit")
+	_check("the exit button exists", exit_btn != null, true)
+	if exit_btn != null:
+		var er: Rect2 = (exit_btn as Control).get_global_rect()
+		_check("the exit button fits inside the viewport height", er.end.y <= vh, true)
+	_check("the hub turbo button exists", main._turbo_btn != null, true)
+	_check("the hub security selector exists", main._sec_btn != null, true)
+	_check("the hub CODEX (0/20) button exists",
+		_find(main, "Button", "CODEX (0/20)") != null, true)
+
+	main._toggle_turbo()
+	_check("toggling turbo flows into solo_descriptor",
+		bool(main._solo_descriptor().get("turbo", false)), true)
+	main._toggle_turbo()
+	SaveGame.record_win_security(0)
+	main._refresh()
+	main._cycle_security()
+	_check("cycling security flows into solo_descriptor",
+		int(main._solo_descriptor().get("security_level", -1)), 1)
+	SaveGame.use_fresh_state()
+	main._refresh()
 
 	var r: Rect2 = (start as Control).get_global_rect()
 	_check("start new run fits inside the viewport height", r.end.y <= vh, true)
@@ -146,6 +166,11 @@ func fits_the_viewport() -> void:
 	_check("the join button exists", join != null, true)
 	_check("an address field exists", addr != null, true)
 	_check("a start session button exists on the multiplayer page", link_start != null, true)
+	_check("the multiplayer page exposes turbo and security controls",
+		main._link_turbo_btn != null and main._link_sec_btn != null, true)
+	if link_start != null:
+		var lsr: Rect2 = (link_start as Control).get_global_rect()
+		_check("start session fits inside the viewport height", lsr.end.y <= vh, true)
 	if host != null and join != null:
 		var hr: Rect2 = (host as Control).get_global_rect()
 		var jr: Rect2 = (join as Control).get_global_rect()
@@ -164,14 +189,45 @@ func fits_the_viewport() -> void:
 	_check("the upgrade rows are in a ScrollContainer", scroll != null, true)
 	_check("the salvage label is populated",
 		main._salvage != null and String(main._salvage.text).contains("salvage"), true)
-	_check("the shop renders all 9 upgrade rows", main._rows.size(), 9)
+	_check("the shop renders all 10 upgrade rows", main._rows.size(), 10)
 	_check("Draft Control row is present",
 		_find(main, "Label", "Draft Control") != null, true)
 	_check("Overclock XP row is present",
 		_find(main, "Label", "Overclock XP") != null, true)
+	_check("Branch Predict row is present",
+		_find(main, "Label", "Branch Predict") != null, true)
 	main._back()
 	for i in 4:
 		await process_frame
+
+	# --- Fusion Codex overlay --------------------------------------------------
+	main._open_codex()
+	for i in 4:
+		await process_frame
+	_check("codex overlay opens",
+		main._codex_overlay != null and main._codex_overlay.visible, true)
+	if main._codex_overlay != null:
+		var cscrim: Control = main._codex_overlay.get_child(0)
+		_check("codex scrim covers the viewport",
+			cscrim.get_global_rect().size, Vector2(vw, vh))
+	_check("codex lists all 20 recipes",
+		main._codex_list.get_child_count(), RecipeTable.all().size())
+	_check("undiscovered recipe renders locked silhouette",
+		_find(main._codex_list, "Label", "??? [LOCKED]") != null, true)
+	SaveGame.record_fusion(&"railgun")
+	main._refresh_codex()
+	for i in 2:
+		await process_frame
+	_check("codex button updates to CODEX (1/20)",
+		String(main._codex_btn.text).contains("CODEX (1/20)"), true)
+	_check("discovered recipe renders recipe triple",
+		_find(main._codex_list, "Label", "beam + interval + buffer_overflow") != null, true)
+	main._dismiss_top()
+	for i in 2:
+		await process_frame
+	_check("cancel dismisses the codex overlay", main._codex_overlay.visible, false)
+	SaveGame.use_fresh_state()
+	main._refresh()
 
 	# --- settings --------------------------------------------------------------
 	# The settings overlay must actually cover the shop: anchored from _ready

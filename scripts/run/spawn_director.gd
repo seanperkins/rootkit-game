@@ -17,6 +17,14 @@ class Wave extends RefCounted:
 		t0 = a; t1 = b; type_index = ti; rate = r; formation = f
 
 enum Formation { RING, STREAM, FLANK, BURST }
+enum EventKind { NONE, RING, STAMPEDE, COURIER }
+
+const EVENT_RING_TIME := 65.0
+const EVENT_COURIER_TIME := 110.0
+const EVENT_STAMPEDE_TIME := 155.0
+const TURBO_EVENT_RING_TIME := 40.0
+const TURBO_EVENT_COURIER_TIME := 65.0
+const TURBO_EVENT_STAMPEDE_TIME := 95.0
 
 const SUBNET_SECONDS := 300.0
 
@@ -89,6 +97,9 @@ var rng := RandomNumberGenerator.new()
 var spawned: int = 0
 var dropped: int = 0        # pool was full; counted, never silently ignored
 var boss_spawned: bool = false
+var ring_done: bool = false
+var stampede_done: bool = false
+var courier_done: bool = false
 
 ## Never in the last minute: ICE arrives at SUBNET_SECONDS and the subnet's
 ## ending is not a stage to share. `tests/test_minibosses` asserts that rule,
@@ -160,15 +171,37 @@ func _init(seed_value: int = 20260829) -> void:
 ## The trade: a frame long enough to step over a boundary entirely skips that
 ## mini-boss. At a 60 Hz tick that is a frame of over a minute, and losing one
 ## arrival is much cheaper than gaining four at once.
-func due_minibosses(dt: float, first_advance: float = 0.0) -> Array:
+func due_minibosses(dt: float, first_advance: float = 0.0, turbo: bool = false) -> Array:
+	var times: Array = SessionRules.TURBO_MINIBOSS_TIMES if turbo else MINIBOSS_TIMES
 	var out := []
-	for k in MINIBOSS_TIMES.size():
+	for k in times.size():
 		if miniboss_fired[k] != 0:
 			continue
-		var at: float = MINIBOSS_TIMES[k] - (first_advance if k == 0 else 0.0)
+		var at: float = float(times[k]) - (first_advance if k == 0 else 0.0)
 		if elapsed < at and elapsed + dt >= at:
 			miniboss_fired[k] = 1
 			out.append(EnemyTable.index_of(MINIBOSS_IDS[k]))
+	return out
+
+## Choreographed once-per-subnet set-pieces. Guarded against post-boss or
+## jumped-past clocks (`elapsed >= limit`), matching due_minibosses' safety.
+func step_events(turbo: bool = false) -> PackedInt32Array:
+	var out := PackedInt32Array()
+	var limit: float = SessionRules.TURBO_SUBNET_SECONDS if turbo else SUBNET_SECONDS
+	if boss_spawned or elapsed >= limit:
+		return out
+	var ring_at: float = TURBO_EVENT_RING_TIME if turbo else EVENT_RING_TIME
+	var courier_at: float = TURBO_EVENT_COURIER_TIME if turbo else EVENT_COURIER_TIME
+	var stampede_at: float = TURBO_EVENT_STAMPEDE_TIME if turbo else EVENT_STAMPEDE_TIME
+	if not ring_done and elapsed >= ring_at:
+		ring_done = true
+		out.append(EventKind.RING)
+	if not courier_done and elapsed >= courier_at:
+		courier_done = true
+		out.append(EventKind.COURIER)
+	if not stampede_done and elapsed >= stampede_at:
+		stampede_done = true
+		out.append(EventKind.STAMPEDE)
 	return out
 
 func reset() -> void:
@@ -179,6 +212,9 @@ func reset() -> void:
 	spawned = 0
 	dropped = 0
 	boss_spawned = false
+	ring_done = false
+	stampede_done = false
+	courier_done = false
 	for i in _milli.size():
 		_milli[i] = 0
 
@@ -204,8 +240,9 @@ func step(dt: float, origin: Vector2, radius: float) -> Array:
 			out.append([w.type_index, _place(w.formation, origin, radius)])
 	return out
 
-func should_spawn_boss() -> bool:
-	return elapsed >= SUBNET_SECONDS and not boss_spawned
+func should_spawn_boss(turbo: bool = false) -> bool:
+	var limit: float = SessionRules.TURBO_SUBNET_SECONDS if turbo else SUBNET_SECONDS
+	return elapsed >= limit and not boss_spawned
 
 func _place(formation: int, origin: Vector2, radius: float) -> Vector2:
 	match formation:

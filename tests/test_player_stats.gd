@@ -63,9 +63,13 @@ func hostile_inputs() -> void:
 		PlayerStats.mitigate(10.0, -50.0, 0.0), 10.0)
 
 func sheet_merge() -> void:
-	var s := PlayerStats.sheet({&"integrity": 80.0, &"armor": 6.0})
+	_check("BASE crit_chance defaults to 0.08", PlayerStats.BASE[&"crit_chance"], 0.08)
+	_check("BASE crit_mult defaults to 1.75", PlayerStats.BASE[&"crit_mult"], 1.75)
+	var s := PlayerStats.sheet({&"integrity": 80.0, &"armor": 6.0, &"crit_chance": 0.25})
 	_check("sheet adds integrity", s[&"integrity"], 208.0)
 	_check("sheet adds armor", s[&"armor"], 6.0)
+	_check("sheet adds crit_chance", s[&"crit_chance"], 0.33)
+	_check("sheet keeps untouched crit_mult", s[&"crit_mult"], 1.75)
 	_check("sheet keeps untouched base", s[&"clock_speed"], 220.0)
 	_check("sheet ignores unknown keys",
 		PlayerStats.sheet({&"nonsense": 5.0}).has(&"nonsense"), false)
