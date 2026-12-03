@@ -11,7 +11,7 @@ var finished := {}
 
 const CASES := ["descriptor_is_peer_independent", "derivation_follows_counters",
 	"validation_rejects_the_hostile", "counters_are_sanitised",
-	"solo_descriptor_is_offline"]
+	"solo_descriptor_is_offline", "program_table_registries_and_sheet"]
 
 func _initialize() -> void:
 	print("ROOTKIT — session descriptor derivation\n")
@@ -21,6 +21,7 @@ func _initialize() -> void:
 	validation_rejects_the_hostile()
 	counters_are_sanitised()
 	solo_descriptor_is_offline()
+	program_table_registries_and_sheet()
 	print("")
 	for c in CASES:
 		if not finished.has(c):
@@ -201,3 +202,32 @@ func solo_descriptor_is_offline() -> void:
 	_check("solo runs at zero input delay", desc["delay"], 0)
 	_check("solo offers never time out", desc["choice_timeout"], 0)
 	finished["solo_descriptor_is_offline"] = true
+
+## ProgramTable parallel registries stay aligned, helpers resolve every program
+## and fall back safely, and apply_sheet applies Operator's +0.10 xp_gain.
+func program_table_registries_and_sheet() -> void:
+	var n := ProgramTable.IDS.size()
+	_check("SKILL_NAMES matches IDS count", ProgramTable.SKILL_NAMES.size(), n)
+	_check("SKILL_COOLDOWNS matches IDS count", ProgramTable.SKILL_COOLDOWNS.size(), n)
+	_check("SKILL_DETAILS matches IDS count", ProgramTable.SKILL_DETAILS.size(), n)
+	_check("PASSIVE_DETAILS matches IDS count", ProgramTable.PASSIVE_DETAILS.size(), n)
+	_check("DETAILS matches IDS count", ProgramTable.DETAILS.size(), n)
+	_check("operator skill name", ProgramTable.skill_name("operator"), "OVERCLOCK")
+	_check("ghost skill name", ProgramTable.skill_name("ghost"), "PHASE BLINK")
+	_check("bulwark skill name", ProgramTable.skill_name("bulwark"), "KINETIC SLAM")
+	_check("virus skill name", ProgramTable.skill_name("virus"), "CORRUPT PULSE")
+	_check("unknown skill name falls back to operator", ProgramTable.skill_name("bogus"), "OVERCLOCK")
+	_check("operator cooldown", ProgramTable.skill_cooldown("operator"), 8.0)
+	_check("ghost cooldown", ProgramTable.skill_cooldown("ghost"), 4.5)
+	_check("bulwark cooldown", ProgramTable.skill_cooldown("bulwark"), 7.0)
+	_check("virus cooldown", ProgramTable.skill_cooldown("virus"), 7.5)
+	_check("unknown cooldown falls back to operator", ProgramTable.skill_cooldown("bogus"), 8.0)
+	var op_sheet := PlayerStats.BASE.duplicate()
+	ProgramTable.apply_sheet(op_sheet, "operator")
+	_check_true("operator apply_sheet adds +0.10 xp_gain",
+		absf(float(op_sheet[&"xp_gain"]) - (float(PlayerStats.BASE[&"xp_gain"]) + 0.10)) < 1e-5)
+	var ghost_sheet := PlayerStats.BASE.duplicate()
+	ProgramTable.apply_sheet(ghost_sheet, "ghost")
+	_check_true("ghost apply_sheet leaves xp_gain at baseline",
+		absf(float(ghost_sheet[&"xp_gain"]) - float(PlayerStats.BASE[&"xp_gain"])) < 1e-5)
+	finished["program_table_registries_and_sheet"] = true

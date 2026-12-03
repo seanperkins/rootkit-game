@@ -98,8 +98,9 @@ var ping_ms: Dictionary = {}
 var _next_ping_ms := 0
 
 ## The host's outbound relay staging: records received or submitted since the
-## last flush, as [slot, tick, move, card, target, offer], and checksum reports
-## as [slot, tick, hash]. One RELAY per peer per flush carries all of it.
+## last flush, as [slot, tick, move, card, target, offer, aim, flags], and
+## checksum reports as [slot, tick, hash]. One RELAY per peer per flush carries
+## all of it.
 var _relay_records: Array = []
 var _relay_checksums: Array = []
 var relays_sent := 0
@@ -384,13 +385,13 @@ func _session_id() -> int:
 ## This peer's own record for a tick. A client sends it to the host; the host
 ## stages it for its next relay and needs no packet.
 func send_input(tick: int, move: Vector2, card: int, target: int, offer: int,
-		aim: Vector2 = Vector2.ZERO) -> void:
+		aim: Vector2 = Vector2.ZERO, flags: int = 0) -> void:
 	input_records_sent += 1
 	if is_host:
-		_relay_records.append([session.local_slot, tick, move, card, target, offer, aim])
+		_relay_records.append([session.local_slot, tick, move, card, target, offer, aim, flags])
 		return
 	_put(HOST_PEER, CH_INPUT, MultiplayerPeer.TRANSFER_MODE_RELIABLE,
-		Protocol.encode_input(_session_id(), tick, move, card, target, offer, aim), true)
+		Protocol.encode_input(_session_id(), tick, move, card, target, offer, aim, flags), true)
 
 ## This peer's periodic checksum. Unreliable: a lost one is replaced by the
 ## next, and a stale one is refused by the retained window on arrival. The host
@@ -832,11 +833,12 @@ func _handle(from: int, channel: int, bytes: PackedByteArray) -> void:
 				_refuse(from)
 				return
 			var slot := int(slot_of_peer[from])
+			var flags := int(rec.get("flags", 0))
 			var stored := _accept_record(slot, tick, rec["move"], rec["card"],
-				rec["target"], rec["offer"], rec["aim"])
+				rec["target"], rec["offer"], rec["aim"], flags)
 			if is_host and stored:
 				_relay_records.append([slot, tick, rec["move"], rec["card"],
-					rec["target"], rec["offer"], rec["aim"]])
+					rec["target"], rec["offer"], rec["aim"], flags])
 		Protocol.Message.RELAY:
 			if channel != CH_INPUT or is_host or from != HOST_PEER:
 				_refuse(from)
@@ -848,7 +850,8 @@ func _handle(from: int, channel: int, bytes: PackedByteArray) -> void:
 			relays_received += 1
 			for r in relay["records"]:
 				if Protocol.valid_tick(Protocol.Message.INPUT, int(r[1]), ctx):
-					_accept_record(int(r[0]), int(r[1]), r[2], int(r[3]), int(r[4]), int(r[5]), r[6])
+					_accept_record(int(r[0]), int(r[1]), r[2], int(r[3]), int(r[4]), int(r[5]),
+						r[6], int(r[7]) if r.size() > 7 else 0)
 			for c in relay["checksums"]:
 				if Protocol.valid_tick(Protocol.Message.CHECKSUM, int(c[1]), ctx) \
 						and session.lockstep != null:
@@ -953,15 +956,15 @@ func _handle(from: int, channel: int, bytes: PackedByteArray) -> void:
 const HELD_MAX := Lockstep.RING * SessionRules.MAX_PLAYERS
 
 func _accept_record(slot: int, tick: int, move: Vector2, card: int, target: int,
-		offer: int, aim: Vector2 = Vector2.ZERO) -> bool:
+		offer: int, aim: Vector2 = Vector2.ZERO, flags: int = 0) -> bool:
 	var stored := session.lockstep != null \
-		and session.lockstep.submit(slot, tick, move, card, target, offer, aim)
+		and session.lockstep.submit(slot, tick, move, card, target, offer, aim, flags)
 	if stored:
 		input_records_received += 1
 		slot_records_in[slot] = int(slot_records_in.get(slot, 0)) + 1
 	if boundary >= 0 and tick > boundary and _held.size() < HELD_MAX \
 			and not _held_has(slot, tick):
-		_held.append([slot, tick, move, card, target, offer, aim])
+		_held.append([slot, tick, move, card, target, offer, aim, flags])
 	return stored
 
 func _input_stale(tick: int, ctx: Dictionary) -> bool:
@@ -991,7 +994,8 @@ func release_boundary() -> void:
 	boundary = -1
 	if session.lockstep != null:
 		for r in _held:
-			session.lockstep.submit(int(r[0]), int(r[1]), r[2], int(r[3]), int(r[4]), int(r[5]), r[6])
+			session.lockstep.submit(int(r[0]), int(r[1]), r[2], int(r[3]), int(r[4]), int(r[5]),
+				r[6], int(r[7]) if r.size() > 7 else 0)
 	_held.clear()
 
 func held_count() -> int:

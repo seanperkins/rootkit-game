@@ -10,7 +10,7 @@ extends SceneTree
 ## readable headlessly, so the check that actually matters is automatable and
 ## nobody has to remember to look.
 
-const EXPECTED_CHECKS := 43
+const EXPECTED_CHECKS := 46
 
 var failures := 0
 var checks := 0
@@ -107,6 +107,12 @@ func fits_the_viewport() -> void:
 	var r: Rect2 = (start as Control).get_global_rect()
 	_check("start new run fits inside the viewport height", r.end.y <= vh, true)
 	_check("start new run fits inside the viewport width", r.end.x <= vw, true)
+	_check("skill input action is registered", InputMap.has_action("skill"), true)
+	_check("skill action carries all 6 key/gamepad bindings",
+		InputMap.action_get_events("skill").size(), 6)
+	var pd_rect: Rect2 = main._program_detail.get_global_rect()
+	_check("program detail fits inside the viewport width",
+		pd_rect.position.x >= 0.0 and pd_rect.end.x <= vw, true)
 
 	var subtitle: Node = _find(main, "Label", "subnet 01")
 	_check("the boot subtitle exists and no longer carries the version",

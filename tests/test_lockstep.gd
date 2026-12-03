@@ -12,7 +12,8 @@ const CASES := ["live_readiness", "dead_records_ignored", "absent_records_empty"
 	"exclusive_ring_bound", "records_stored_verbatim",
 	"checksum_agreement_and_desync", "snapshot_window_merge",
 	"the_record_carries_an_aim_on_the_wire", "the_aim_rides_the_record",
-	"a_window_carries_aims"]
+	"a_window_carries_aims", "the_record_carries_flags_on_the_wire",
+	"flags_ride_the_record_and_window"]
 
 func _initialize() -> void:
 	print("ROOTKIT — lockstep ring\n")
@@ -29,6 +30,8 @@ func _initialize() -> void:
 	the_record_carries_an_aim_on_the_wire()
 	the_aim_rides_the_record()
 	a_window_carries_aims()
+	the_record_carries_flags_on_the_wire()
+	flags_ride_the_record_and_window()
 	print("")
 	for c in CASES:
 		if not finished.has(c):
@@ -247,7 +250,7 @@ func the_record_carries_an_aim_on_the_wire() -> void:
 	var relay := Protocol.encode_relay(77, 6, [[1, 5, Vector2.RIGHT, -1, -1, -1, aim]], [])
 	var rl: Dictionary = Protocol.decode_relay(Protocol.decode_envelope(relay, ctx)["body"])
 	_check_true("the relay decodes", not rl.is_empty())
-	_check("a relay record is seven fields with the aim last", rl["records"][0], [1, 5, Vector2.RIGHT, -1, -1, -1, aim])
+	_check("a relay record is eight fields with flags last", rl["records"][0], [1, 5, Vector2.RIGHT, -1, -1, -1, aim, 0])
 	finished["the_record_carries_an_aim_on_the_wire"] = true
 
 func _out5() -> Array:
@@ -295,3 +298,83 @@ func a_window_carries_aims() -> void:
 	missing.erase("aims")
 	_check("a window with no aims is refused", Lockstep.new(2, 2).merge_window(missing, 0), false)
 	finished["a_window_carries_aims"] = true
+
+func _out6() -> Array:
+	var o := _out5()
+	var f := PackedByteArray(); f.resize(SessionRules.MAX_PLAYERS)
+	o.append(f)
+	return o
+
+## The wire record carries u8 flags (FLAG_SKILL) in both INPUT and RELAY bodies.
+func the_record_carries_flags_on_the_wire() -> void:
+	var ctx := {"session_id": 77}
+	var aim := Vector2(0.0, 1.0)
+	var bytes := Protocol.encode_input(77, 5, Vector2.RIGHT, 1, 2, 3, aim, Lockstep.FLAG_SKILL)
+	var env := Protocol.decode_envelope(bytes, ctx)
+	_check_true("flagged INPUT envelope decodes", not env.is_empty())
+	var rec: Dictionary = Protocol.decode_input(env["body"])
+	_check("INPUT body length matches INPUT_BODY (29)", (env["body"] as PackedByteArray).size(), 29)
+	_check("FLAG_SKILL round-trips through decode_input", rec.get("flags", -1), Lockstep.FLAG_SKILL)
+	var plain := Protocol.encode_input(77, 5, Vector2.RIGHT, 1, 2, 3, aim)
+	var plain_rec: Dictionary = Protocol.decode_input(Protocol.decode_envelope(plain, ctx)["body"])
+	_check("omitted flags default to zero", plain_rec.get("flags", -1), 0)
+	var relay := Protocol.encode_relay(77, 6,
+		[[1, 5, Vector2.RIGHT, -1, -1, -1, aim, Lockstep.FLAG_SKILL],
+		[0, 5, Vector2.LEFT, -1, -1, -1, Vector2.ZERO]], [])
+	var rl: Dictionary = Protocol.decode_relay(Protocol.decode_envelope(relay, ctx)["body"])
+	_check_true("flagged relay decodes", not rl.is_empty())
+	_check("relay record carries FLAG_SKILL as 8th element",
+		rl["records"][0], [1, 5, Vector2.RIGHT, -1, -1, -1, aim, Lockstep.FLAG_SKILL])
+	_check("relay record with omitted flags defaults 8th element to 0",
+		rl["records"][1], [0, 5, Vector2.LEFT, -1, -1, -1, Vector2.ZERO, 0])
+	finished["the_record_carries_flags_on_the_wire"] = true
+
+## Flags ride the lockstep ring, zero on prime/prime_slot and missing slots, and
+## round-trip through snapshot_window/merge_window (which refuses bad flags).
+func flags_ride_the_record_and_window() -> void:
+	var ls := Lockstep.new(2, 2)
+	ls.submit(0, 0, Vector2.RIGHT, -1, -1, -1, Vector2.ZERO, Lockstep.FLAG_SKILL)
+	ls.submit(1, 0, Vector2.LEFT, -1, -1, -1, Vector2.ZERO)
+	var o := _out6()
+	_check_true("take with six buffers", ls.take(0, o[0], o[1], o[2], o[3], o[4], o[5]))
+	_check("slot zero's FLAG_SKILL is delivered", o[5][0], Lockstep.FLAG_SKILL)
+	_check("slot one's omitted flags are zero", o[5][1], 0)
+	_check("absent slot two's flags are zero", o[5][2], 0)
+
+	# Prime and prime_slot must zero any prior flag byte in recycled cells.
+	ls.submit(0, 1, Vector2.RIGHT, -1, -1, -1, Vector2.ZERO, Lockstep.FLAG_SKILL)
+	ls.prime(1, 1)
+	_check_true("primed tick takes", ls.take(1, o[0], o[1], o[2], o[3], o[4], o[5]))
+	_check("prime zeroes flags", o[5][0], 0)
+	ls.submit(0, 2, Vector2.RIGHT, -1, -1, -1, Vector2.ZERO, Lockstep.FLAG_SKILL)
+	ls.prime_slot(0, 2, 2)
+	ls.submit(1, 2, Vector2.LEFT, -1, -1, -1, Vector2.ZERO, Lockstep.FLAG_SKILL)
+	_check_true("prime_slot tick takes", ls.take(2, o[0], o[1], o[2], o[3], o[4], o[5]))
+	_check("prime_slot zeroes only the primed slot's flags", o[5][0], 0)
+	_check("prime_slot leaves other slot's flags intact", o[5][1], Lockstep.FLAG_SKILL)
+
+	# Snapshot window round-trip + hostile rejection on missing/mismatched flags.
+	var src := Lockstep.new(2, 2)
+	src.submit(0, 1, Vector2.RIGHT, -1, -1, -1, Vector2.ZERO, Lockstep.FLAG_SKILL)
+	src.submit(1, 1, Vector2.LEFT, -1, -1, -1, Vector2.ZERO, 0)
+	var snap := src.snapshot_window(0)
+	_check("snapshot_window includes flags", snap.has("flags"), true)
+	var dst := Lockstep.new(2, 2)
+	_check_true("flagged window merges", dst.merge_window(snap, 0))
+	dst.submit(0, 0, Vector2.ZERO, -1, -1, -1)
+	dst.submit(1, 0, Vector2.ZERO, -1, -1, -1)
+	dst.take(0, o[0], o[1], o[2], o[3], o[4], o[5])
+	_check_true("tick one takes from merged window", dst.take(1, o[0], o[1], o[2], o[3], o[4], o[5]))
+	_check("slot zero's FLAG_SKILL survived snapshot/merge", o[5][0], Lockstep.FLAG_SKILL)
+	_check("slot one's zero flags survived snapshot/merge", o[5][1], 0)
+
+	var bad_len: Dictionary = snap.duplicate()
+	bad_len["flags"] = PackedByteArray()
+	_check("window with mismatched flags length is refused", Lockstep.new(2, 2).merge_window(bad_len, 0), false)
+	var missing_flags: Dictionary = snap.duplicate()
+	missing_flags.erase("flags")
+	_check("window with missing flags is refused", Lockstep.new(2, 2).merge_window(missing_flags, 0), false)
+	var bad_type: Dictionary = snap.duplicate()
+	bad_type["flags"] = [1, 0]
+	_check("window with non-PackedByteArray flags is refused", Lockstep.new(2, 2).merge_window(bad_type, 0), false)
+	finished["flags_ride_the_record_and_window"] = true
