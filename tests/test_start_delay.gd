@@ -9,7 +9,8 @@ var failures := 0
 var finished := {}
 
 const CASES := ["the_formula_table", "a_relay_lobby_scales_to_its_roster",
-	"the_preview_matches_the_freeze_on_the_client", "solo_and_the_caps_hold"]
+	"the_preview_matches_the_freeze_on_the_client", "solo_and_the_caps_hold",
+	"rtt_delay_scales_with_measured_latency"]
 
 func _initialize() -> void:
 	print("ROOTKIT — start delay\n")
@@ -19,6 +20,7 @@ func _initialize() -> void:
 	a_relay_lobby_scales_to_its_roster()
 	the_preview_matches_the_freeze_on_the_client()
 	solo_and_the_caps_hold()
+	rtt_delay_scales_with_measured_latency()
 	print("")
 	for c in CASES:
 		if not finished.has(c):
@@ -138,3 +140,21 @@ func solo_and_the_caps_hold() -> void:
 	_check("the clamped ceiling survives validation at the full table",
 		int(maxed.start()["delay"]), SessionRules.DEFAULT_DELAY + 4)
 	finished["solo_and_the_caps_hold"] = true
+
+func rtt_delay_scales_with_measured_latency() -> void:
+	_check("unmeasured RTT keeps roster formula",
+		NetworkSession.rtt_delay(0, SessionRules.RELAY_DELAY, 2), 2)
+	_check("lone host stays zero even with RTT set",
+		NetworkSession.rtt_delay(80, SessionRules.RELAY_DELAY, 1), 0)
+	_check("2-player 60ms WAN relay raises delay to 5 ticks",
+		NetworkSession.rtt_delay(60, SessionRules.RELAY_DELAY, 2), 5)
+	_check("2-player 100ms WAN relay raises delay to 7 ticks",
+		NetworkSession.rtt_delay(100, SessionRules.RELAY_DELAY, 2), 7)
+	_check("extreme RTT clamps to DEFAULT_DELAY + 4",
+		NetworkSession.rtt_delay(400, SessionRules.RELAY_DELAY, 2), SessionRules.DEFAULT_DELAY + 4)
+	var host := _host(SessionRules.RELAY_DELAY)
+	host.admit(_hello("wan_friend"), 5)
+	host.lobby_rtt_ms = 60
+	_check("lobby_descriptor reflects measured RTT", int(host.lobby_descriptor()["delay"]), 5)
+	_check("start() freezes measured RTT delay", int(host.start()["delay"]), 5)
+	finished["rtt_delay_scales_with_measured_latency"] = true

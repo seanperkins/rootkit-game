@@ -15,6 +15,7 @@ const PORT := 43217
 const CASES := ["reliable_input_survives_withheld_polling", "one_relay_bundle_per_tick",
 	"a_snapshot_does_not_delay_input", "pings_and_counters",
 	"flags_round_trip_over_loopback", "tick_windows_are_distinct",
+	"real_udp_resync_and_compressed_snapshots",
 	"foreign_envelopes_are_refused", "a_join_after_start_is_refused",
 	"malformed_packets_are_counted_then_cut", "silence_parks_after_three_seconds",
 	"a_refused_joiner_reaches_a_session_knowing_client"]
@@ -42,6 +43,7 @@ func _initialize() -> void:
 	pings_and_counters()
 	flags_round_trip_over_loopback()
 	tick_windows_are_distinct()
+	real_udp_resync_and_compressed_snapshots()
 	foreign_envelopes_are_refused()
 	a_join_after_start_is_refused()
 	malformed_packets_are_counted_then_cut()
@@ -310,8 +312,12 @@ func tick_windows_are_distinct() -> void:
 		Protocol.valid_tick(M.CHECKSUM, 100 - Lockstep.RING, ctx), true)
 	_check("but not past the retained window",
 		Protocol.valid_tick(M.CHECKSUM, 100 - Lockstep.RING - 1, ctx), false)
-	_check("a boundary inside delay + margin is refused",
-		Protocol.valid_tick(M.RESYNC, 106, ctx), false)
+	_check("a boundary behind executed is refused",
+		Protocol.valid_tick(M.RESYNC, 99, ctx), false)
+	_check("a boundary at executed is accepted (client advanced while in flight)",
+		Protocol.valid_tick(M.RESYNC, 100, ctx), true)
+	_check("a boundary inside delay + margin is accepted on the receiver",
+		Protocol.valid_tick(M.END_CHECK, 105, ctx), true)
 	_check("a boundary at delay + margin is accepted",
 		Protocol.valid_tick(M.RESYNC, 107, ctx), true)
 	_check("a boundary past the ring is refused",
@@ -329,6 +335,72 @@ func tick_windows_are_distinct() -> void:
 	_check("while records behind executed stay refused",
 		Protocol.valid_tick(M.INPUT, 99, armed_live), false)
 	finished["tick_windows_are_distinct"] = true
+
+## Real-UDP RESYNC/END_CHECK arriving after the client has advanced past the
+## host's send tick (issue #5 follow-up), compressed snapshot round-trip +
+## hostile ZSTD rejection, and chunked relay flushes > 255 records.
+func real_udp_resync_and_compressed_snapshots() -> void:
+	var malformed_before := host_t.malformed_total + client_t.malformed_total
+	# Host schedules boundary at host.executed + delay + BOUNDARY_MARGIN, while
+	# client has already advanced 2 ticks while the packet was in flight.
+	var host_exec := hs.lockstep.executed
+	cs.lockstep.executed = host_exec + 2
+	var boundary := host_exec + hs.lockstep.delay + Protocol.BOUNDARY_MARGIN
+	cs.inbox.clear()
+	host_t.send_control(Protocol.Message.RESYNC, boundary, {"clears_end": false}, client_id)
+	host_t.send_control(Protocol.Message.END_CHECK, boundary, {}, client_id)
+	host_t.flush_outbound()
+	_pump(60)
+	var saw_resync := false
+	var saw_end_check := false
+	for msg in cs.inbox:
+		if int(msg["kind"]) == Protocol.Message.RESYNC and int(msg["body"]["tick"]) == boundary:
+			saw_resync = true
+		elif int(msg["kind"]) == Protocol.Message.END_CHECK and int(msg["body"]["tick"]) == boundary:
+			saw_end_check = true
+	_check("RESYNC reaches a client ahead of host send tick", saw_resync, true)
+	_check("END_CHECK reaches a client ahead of host send tick", saw_end_check, true)
+	_check("neither triggered a malformed refusal",
+		host_t.malformed_total + client_t.malformed_total, malformed_before)
+	cs.inbox.clear()
+	# Snapshot compression shrinks repetitive payloads and rejects hostile ZSTD headers.
+	var raw_snap := PackedByteArray()
+	raw_snap.resize(16384)
+	for k in range(0, raw_snap.size(), 64):
+		raw_snap[k] = (k / 64) & 0xFF
+	var wire := Protocol.encode_snapshot(77, boundary, raw_snap)
+	_check_true("compressed snapshot is much smaller than raw (%d vs %d)" % [wire.size(), raw_snap.size()],
+		wire.size() < raw_snap.size() / 4)
+	var wire_env := Protocol.decode_envelope(wire, {"session_id": 77})
+	_check("decode_snapshot restores compressed payload verbatim",
+		Protocol.decode_snapshot(wire_env["body"]), raw_snap)
+	# Zip-bomb guard: declared uncompressed length > SNAPSHOT_MAX is refused.
+	var bomb := StreamPeerBuffer.new()
+	bomb.big_endian = false
+	bomb.put_u32(Protocol.SNAPSHOT_ZSTD_MAGIC)
+	bomb.put_u32(SessionRules.SNAPSHOT_MAX + 1)
+	bomb.put_data(PackedByteArray([1, 2, 3, 4]))
+	_check("oversized ZSTD header is refused", Protocol.decode_snapshot(bomb.data_array).is_empty(), true)
+	# Corrupt ZSTD stream is refused.
+	var corrupt := StreamPeerBuffer.new()
+	corrupt.big_endian = false
+	corrupt.put_u32(Protocol.SNAPSHOT_ZSTD_MAGIC)
+	corrupt.put_u32(128)
+	corrupt.put_data(PackedByteArray([0xDE, 0xAD, 0xBE, 0xEF]))
+	_check("corrupt ZSTD payload is refused", Protocol.decode_snapshot(corrupt.data_array).is_empty(), true)
+	# Chunked flush_relay: > 255 records split cleanly into multiple bundles.
+	var relays_before := host_t.relays_sent
+	for k in 260:
+		host_t.send_input(cs.lockstep.executed + (k % 20), Vector2.ZERO, -1, -1, -1)
+	host_t.flush_relay(cs.lockstep.executed)
+	_check("260 staged records flush as two chunked bundles",
+		host_t.relays_sent - relays_before, 2)
+	_pump(50)
+	_check("chunked bundles produce zero malformed packets",
+		host_t.malformed_total + client_t.malformed_total, malformed_before)
+	# Restore client executed cursor for subsequent cases.
+	cs.lockstep.executed = host_exec
+	finished["real_udp_resync_and_compressed_snapshots"] = true
 
 ## A wrong protocol byte or a foreign session id never reaches a body decode;
 ## only HELLO is exempt from the session check, because a fresh joiner has none.

@@ -35,6 +35,12 @@ const PING_INTERVAL_MS := 1000
 ## Retain that bounded window so one-sided direct failure can replay the seam
 ## over the still-live relay; duplicates are rejected by slot and absolute tick.
 const DIRECT_REPLAY_MAX := Lockstep.RING
+## ENet's timeout_limit is an exponential backoff multiplier (default 32), NOT ms.
+const ENET_TIMEOUT_LIMIT := 32
+## When a same-NAT peer dials its LAN candidate first, switch to the reflexive
+## fallback after this many ms so CGNAT (same public IP, separate LANs) still
+## gets most of PUNCH_TIMEOUT_MS to try the public endpoint.
+const LAN_FALLBACK_MS := 1000
 
 ## One connection per host-client pair. Godot permits one outgoing
 ## connect_to_host per ENetConnection; the host therefore owns up to three of
@@ -46,9 +52,14 @@ class DirectLink extends RefCounted:
 	var key := ""
 	var conn: ENetConnection = null
 	var packet: ENetPacketPeer = null
+	var outbound_peer: ENetPacketPeer = null
 	var peers: Array[ENetPacketPeer] = []
 	var remote_host := ""
 	var remote_port := 0
+	var alt_host := ""
+	var alt_port := 0
+	var alt_switch_ms := 0
+	var tried_alt := false
 	var local_host := ""
 	var local_port := 0
 	var deadline_ms := 0
@@ -132,6 +143,7 @@ var member := -1
 ## gone); "" while fine.
 var relay_error := ""
 var _relay_address := ""
+var _relay_ip := ""
 var _relay_port := 0
 var _relay_up := false           # the ENet link to the relay
 var _polling := false            # inside poll(): listeners must not replace the peer
@@ -200,12 +212,14 @@ func _dial_relay(p_session: NetworkSession, as_host: bool, room_code: String,
 	_relay_up = false
 	_room_up = false
 	_relay_address = address
+	_relay_ip = address if address.is_valid_ip_address() \
+		else IP.resolve_hostname(address, IP.TYPE_IPV4)
 	_relay_port = port
 	_punch_discovery_port = punch_port
 	_punch_token = ""
 	_destroy_links()
 	peer = ENetMultiplayerPeer.new()
-	var err := peer.create_client(address, port, CHANNELS)
+	var err := peer.create_client(_relay_ip if _relay_ip != "" else address, port, CHANNELS)
 	if err != OK:
 		peer = null
 		return err
@@ -221,7 +235,7 @@ func _on_peer_connected(id: int) -> void:
 	# of silence parks a slot.
 	var pp := peer.get_peer(id)
 	if pp != null:
-		pp.set_timeout(SessionRules.PEER_TIMEOUT_MS, SessionRules.PEER_TIMEOUT_MS,
+		pp.set_timeout(ENET_TIMEOUT_LIMIT, SessionRules.PEER_TIMEOUT_MS,
 			SessionRules.PEER_TIMEOUT_MS)
 	if relayed:
 		# The link to the relay is up: ask for a room. peer_joined waits for
@@ -380,7 +394,48 @@ func _put_raw(target: int, channel: int, mode: int, bytes: PackedByteArray) -> v
 	peer.put_packet(bytes)
 
 func _session_id() -> int:
-	return int(session.descriptor.get("session_id", 0)) if session != null else 0
+	if session == null:
+		return 0
+	var sid := int(session.descriptor.get("session_id", 0))
+	return sid if sid != 0 else session.lobby_session_id
+
+## Flush all queued outbound ENet packets (main peer + active direct links) onto
+## the UDP socket immediately instead of waiting for the next tick's poll().
+func flush_outbound() -> void:
+	if peer != null and peer.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTED \
+			and peer.host != null:
+		peer.host.flush()
+	for link in _links.values():
+		var dl: DirectLink = link
+		if dl != null and dl.conn != null:
+			dl.conn.flush()
+
+## Optional `--relay host[:port]` user command-line override so a relocated
+## droplet or local test relay can be targeted without rebuilding.
+static func relay_endpoint() -> Dictionary:
+	var host := SessionRules.RELAY_ADDRESS
+	var port := SessionRules.RELAY_PORT
+	var punch_port := SessionRules.PUNCH_DISCOVERY_PORT
+	var args := OS.get_cmdline_user_args()
+	for i in args.size():
+		if args[i] == "--relay" and i + 1 < args.size():
+			var raw := str(args[i + 1]).strip_edges()
+			if raw != "":
+				var colon := raw.rfind(":")
+				if colon > 0 and not raw.contains("]"):
+					var p := int(raw.substr(colon + 1))
+					if p > 0 and p <= 65535:
+						host = raw.substr(0, colon)
+						port = p
+					else:
+						host = raw
+				else:
+					host = raw
+		elif args[i] == "--punch-port" and i + 1 < args.size():
+			var pp := int(args[i + 1])
+			if pp >= 0 and pp <= 65535:
+				punch_port = pp
+	return {"host": host, "port": port, "punch_port": punch_port}
 
 ## This peer's own record for a tick. A client sends it to the host; the host
 ## stages it for its next relay and needs no packet.
@@ -406,19 +461,33 @@ func send_checksum(tick: int, hash_value: int) -> void:
 		Protocol.encode_checksum(_session_id(), tick, hash_value))
 
 ## The host's once-per-tick relay: ONE reliable bundle to every client carrying
-## every record and checksum staged since the last flush. Never a forward per
-## incoming INPUT.
+## every record and checksum staged since the last flush (chunked at
+## RELAY_MAX_RECORDS if a burst ever exceeds 255 so no record is ever dropped).
+## Flushes ENet outbound buffers immediately so the bundle leaves this tick.
 func flush_relay(tick: int) -> void:
 	if not is_host or peer == null:
 		return
 	if _relay_records.is_empty() and _relay_checksums.is_empty():
 		return
-	var bytes := Protocol.encode_relay(_session_id(), tick, _relay_records, _relay_checksums)
-	for id in slot_of_peer.keys():
-		_put(int(id), CH_INPUT, MultiplayerPeer.TRANSFER_MODE_RELIABLE, bytes, true)
-		relays_sent += 1
+	var r_off := 0
+	var c_off := 0
+	var sid := _session_id()
+	while r_off < _relay_records.size() or c_off < _relay_checksums.size():
+		var r_end := mini(r_off + Protocol.RELAY_MAX_RECORDS, _relay_records.size())
+		var c_end := mini(c_off + Protocol.RELAY_MAX_RECORDS, _relay_checksums.size())
+		var r_slice: Array = _relay_records if (r_off == 0 and r_end == _relay_records.size()) \
+			else _relay_records.slice(r_off, r_end)
+		var c_slice: Array = _relay_checksums if (c_off == 0 and c_end == _relay_checksums.size()) \
+			else _relay_checksums.slice(c_off, c_end)
+		var bytes := Protocol.encode_relay(sid, tick, r_slice, c_slice)
+		for id in slot_of_peer.keys():
+			_put(int(id), CH_INPUT, MultiplayerPeer.TRANSFER_MODE_RELIABLE, bytes, true)
+			relays_sent += 1
+		r_off = r_end
+		c_off = c_end
 	_relay_records.clear()
 	_relay_checksums.clear()
+	flush_outbound()
 
 ## A control message, reliable on channel 0. `to` is a peer id; 0 broadcasts
 ## from the host, and a client always addresses the host.
@@ -489,12 +558,11 @@ func poll() -> void:
 
 ## One PING to every bound peer per PING_INTERVAL_MS, over the same channel 0
 ## path game records use. Never called while the link is down; never touches
-## the simulation. Gated on `started`: before START the host's descriptor is
-## still empty (its session id is 0) while a client's already holds the id, so
-## a probe sent in the lobby would be refused as a foreign session, counted,
-## and — after BAD_PACKETS worth of one-per-second probes — cut the peer.
+## the simulation. Gated on `_session_id() != 0`: a host always has its lobby
+## session id, while a client acquires it on WELCOME, so lobby pings start as
+## soon as a joiner is admitted and never trigger foreign-session refusals.
 func _ping_step() -> void:
-	if session == null or not session.started or not connected() \
+	if session == null or _session_id() == 0 or not connected() \
 			or slot_of_peer.is_empty():
 		return
 	var now := Time.get_ticks_msec()
@@ -504,6 +572,7 @@ func _ping_step() -> void:
 	for id in slot_of_peer.keys():
 		_put(int(id), CH_INPUT, MultiplayerPeer.TRANSFER_MODE_UNRELIABLE,
 			Protocol.encode_control(Protocol.Message.PING, _session_id(), 0, {"t": now}))
+	flush_outbound()
 
 ## One primitive snapshot of the always-on counters and the measured round
 ## trips, for the HUD panel and the netlog. Display only; nothing in the
@@ -605,9 +674,12 @@ func _local_candidate() -> String:
 func _send_discovery(link: DirectLink, now_ms: int) -> void:
 	if link.conn == null or link.dialed:
 		return
+	var disc_host := _relay_ip if _relay_ip != "" else _relay_address
+	if not disc_host.is_valid_ip_address():
+		return
 	var op := {"op": "discover", "token": link.token, "target": link.target,
 		"local_host": link.local_host, "local_port": link.local_port}
-	link.conn.socket_send(_relay_address, _punch_discovery_port,
+	link.conn.socket_send(disc_host, _punch_discovery_port,
 		RelayFrame.encode_op(op))
 	link.next_discovery_ms = now_ms + DISCOVERY_RETRY_MS
 
@@ -618,28 +690,59 @@ func _receive_punch(op: Dictionary) -> void:
 		return
 	var host := str(op.get("host", ""))
 	var port := int(op.get("port", 0))
+	var local_host := str(op.get("local_host", ""))
+	var local_port := int(op.get("local_port", 0))
+	var same_nat := bool(op.get("same_nat", false))
 	var key := str(op.get("key", ""))
 	if host == "" or host.length() > SessionRules.ADDRESS_MAX \
 			or port <= 0 or port > 65535 or key.length() < 16 \
 			or key.length() > SessionRules.RELAY_OP_MAX:
 		_destroy_link(target)
 		return
+	var has_local := local_host != "" and local_host.length() <= SessionRules.ADDRESS_MAX \
+		and local_host.is_valid_ip_address() and local_port > 0 and local_port <= 65535 \
+		and (local_host != host or local_port != port)
 	link.key = key
-	link.remote_host = host
-	link.remote_port = port
 	link.dialed = true
 	var now := Time.get_ticks_msec()
 	link.deadline_ms = now + SessionRules.PUNCH_TIMEOUT_MS
-	link.next_punch_ms = now + PUNCH_RETRY_MS
-	# Open the mapping before connect_to_host queues ENet's SYN. service() below
-	# is what actually transmits the SYN.
-	link.conn.socket_send(host, port, PackedByteArray([0]))
-	link.packet = link.conn.connect_to_host(host, port, CHANNELS, member)
-	if link.packet == null:
-		_destroy_link(target)
+	if same_nat and has_local:
+		# Both peers sit behind the same public IP (same LAN or CGNAT): try the
+		# LAN address first (avoids non-hairpinning routers), and fall back to
+		# the reflexive address after LAN_FALLBACK_MS in case of CGNAT.
+		link.remote_host = local_host
+		link.remote_port = local_port
+		link.alt_host = host
+		link.alt_port = port
+		link.alt_switch_ms = now + LAN_FALLBACK_MS
 	else:
-		link.packet.set_timeout(SessionRules.PEER_TIMEOUT_MS,
-			SessionRules.PEER_TIMEOUT_MS, SessionRules.PEER_TIMEOUT_MS)
+		link.remote_host = host
+		link.remote_port = port
+		if has_local:
+			link.alt_host = local_host
+			link.alt_port = local_port
+			link.alt_switch_ms = now + SessionRules.PUNCH_TIMEOUT_MS - LAN_FALLBACK_MS
+	_dial_direct_target(link, now)
+
+func _dial_direct_target(link: DirectLink, now_ms: int) -> void:
+	link.next_punch_ms = now_ms + PUNCH_RETRY_MS
+	# Open the mapping before connect_to_host queues ENet's SYN. service()/flush()
+	# is what actually transmits the SYN.
+	link.conn.socket_send(link.remote_host, link.remote_port, PackedByteArray([0]))
+	var pp := link.conn.connect_to_host(link.remote_host, link.remote_port, CHANNELS, member)
+	if pp == null:
+		_destroy_link(link.target)
+		return
+	link.packet = pp
+	link.outbound_peer = pp
+	pp.set_timeout(ENET_TIMEOUT_LIMIT,
+		SessionRules.PEER_TIMEOUT_MS, SessionRules.PEER_TIMEOUT_MS)
+	link.conn.flush()
+
+func _is_preferred_direct(link: DirectLink, pp: ENetPacketPeer) -> bool:
+	# Deterministic simultaneous-open tie-breaker: the host-initiated association
+	# wins on both ends (host keeps its outbound_peer; client keeps its inbound).
+	return (pp == link.outbound_peer) if is_host else (pp != link.outbound_peer)
 
 func _poll_punch() -> void:
 	var now := Time.get_ticks_msec()
@@ -650,10 +753,23 @@ func _poll_punch() -> void:
 			continue
 		if not link.dialed and now >= link.next_discovery_ms:
 			_send_discovery(link, now)
-		elif link.dialed and not link.direct and now >= link.next_punch_ms:
-			link.conn.socket_send(link.remote_host, link.remote_port,
-				PackedByteArray([0]))
-			link.next_punch_ms = now + PUNCH_RETRY_MS
+		elif link.dialed and not link.direct:
+			if not link.tried_alt and link.alt_host != "" and link.alt_switch_ms > 0 \
+					and now >= link.alt_switch_ms and link.peers.is_empty():
+				link.tried_alt = true
+				if link.outbound_peer != null:
+					link.outbound_peer.reset()
+					link.outbound_peer = null
+					link.packet = null
+				link.remote_host = link.alt_host
+				link.remote_port = link.alt_port
+				_dial_direct_target(link, now)
+				if not _links.has(target):
+					continue
+			elif now >= link.next_punch_ms:
+				link.conn.socket_send(link.remote_host, link.remote_port,
+					PackedByteArray([0]))
+				link.next_punch_ms = now + PUNCH_RETRY_MS
 		var gone := false
 		while link.conn != null:
 			var event := link.conn.service(0)
@@ -666,18 +782,22 @@ func _poll_punch() -> void:
 			var packet: ENetPacketPeer = event[1]
 			if kind == ENetConnection.EVENT_DISCONNECT:
 				link.peers.erase(packet)
-				if packet == link.packet or link.peers.is_empty():
+				if packet == link.outbound_peer:
+					link.outbound_peer = null
+				if link.peers.is_empty():
 					if packet == link.packet:
 						link.packet = null
 					gone = true
 					break
+				if packet == link.packet:
+					link.packet = link.peers[0]
 				continue
 			if kind == ENetConnection.EVENT_CONNECT:
 				if not link.peers.has(packet):
 					link.peers.append(packet)
 				if link.packet == null:
 					link.packet = packet
-				packet.set_timeout(SessionRules.PEER_TIMEOUT_MS,
+				packet.set_timeout(ENET_TIMEOUT_LIMIT,
 					SessionRules.PEER_TIMEOUT_MS, SessionRules.PEER_TIMEOUT_MS)
 				if not _send_direct_op(link, "direct_hello", packet):
 					link.peers.erase(packet)
@@ -700,7 +820,10 @@ func _send_direct_op(link: DirectLink, kind: String, target_peer: ENetPacketPeer
 		return false
 	var bytes := RelayFrame.encode_op(
 		{"op": kind, "member": member, "key": link.key})
-	return pp.send(CH_INPUT, bytes, ENetPacketPeer.FLAG_RELIABLE) == OK
+	var ok := pp.send(CH_INPUT, bytes, ENetPacketPeer.FLAG_RELIABLE) == OK
+	if ok and link.conn != null:
+		link.conn.flush()
+	return ok
 
 func _direct_packet(link: DirectLink, packet: ENetPacketPeer,
 		channel: int) -> void:
@@ -719,13 +842,24 @@ func _direct_packet(link: DirectLink, packet: ENetPacketPeer,
 			if not _send_direct_op(link, "direct_ack", packet):
 				_destroy_link(link.target)
 		elif kind == "direct_ack":
-			link.packet = packet
-			for other in link.peers.duplicate():
-				if other != packet:
-					other.peer_disconnect_later()
-					link.peers.erase(other)
-			link.direct = true
-			if not link.reported:
+			var preferred := _is_preferred_direct(link, packet)
+			if preferred:
+				link.packet = packet
+				for other in link.peers.duplicate():
+					if other != packet:
+						other.peer_disconnect_later()
+						link.peers.erase(other)
+				link.direct = true
+			elif link.direct and link.packet != null and _is_preferred_direct(link, link.packet):
+				# Already established on the preferred association; retire the duplicate.
+				packet.peer_disconnect_later()
+				link.peers.erase(packet)
+			else:
+				# Promote for asymmetric NATs where only the non-preferred half
+				# connects, without disconnecting a preferred peer if present.
+				link.packet = packet
+				link.direct = true
+			if link.direct and not link.reported:
 				link.reported = true
 				_put_raw(HOST_PEER, CH_INPUT,
 					MultiplayerPeer.TRANSFER_MODE_RELIABLE,
@@ -879,7 +1013,11 @@ func _handle(from: int, channel: int, bytes: PackedByteArray) -> void:
 					or body.size() > SessionRules.SNAPSHOT_MAX:
 				_refuse(from)
 				return
-			snapshot_received.emit(tick, body)
+			var decoded := Protocol.decode_snapshot(body)
+			if decoded.is_empty():
+				_refuse(from)
+				return
+			snapshot_received.emit(tick, decoded)
 		Protocol.Message.PING:
 			# Transport-level, never session state: the reply echoes the probe
 			# timestamp so the sender measures the round trip on this path.

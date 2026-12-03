@@ -15,6 +15,10 @@ const MAX_MEMBERS := 4
 ## the code. It read in the shell as "lost the relay", over and over.
 const CREATE_GRACE_MS := SessionRules.ROOM_IDLE_MS
 const IDLE_UNJOINED_MS := 60000
+## Per-peer rolling 1-second rate limits: generous enough for 4-player 60 Hz
+## traffic plus a compressed/full snapshot burst, low enough to cut a flooder.
+const PEER_MAX_PACKETS_PER_SEC := 400
+const PEER_MAX_BYTES_PER_SEC := 2 * 1024 * 1024
 ## Refusal reasons, as the wire carries them.
 const UNKNOWN := "unknown"
 const FULL := "full"
@@ -25,6 +29,7 @@ var rooms: Dictionary = {}          # code -> {host, members: {id: peer}, create
 var room_of_peer: Dictionary = {}   # peer -> code
 var member_of_peer: Dictionary = {} # peer -> member id
 var _connected: Dictionary = {}     # peer -> connect timestamp ms
+var _peer_rate: Dictionary = {}     # peer -> [window_start_ms, packets, bytes]
 var token_peer: Dictionary = {}     # punch token -> relay peer id (reflexive discovery)
 var _rng := RandomNumberGenerator.new()
 var _crypto := Crypto.new()
@@ -47,6 +52,7 @@ func is_connected_peer(peer: int) -> bool:
 func disconnect_peer(peer: int) -> Array:
 	var actions := []
 	_connected.erase(peer)
+	_peer_rate.erase(peer)
 	if not room_of_peer.has(peer):
 		return actions
 	var code: String = room_of_peer[peer]
@@ -81,7 +87,19 @@ func disconnect_peer(peer: int) -> Array:
 			RelayFrame.encode_op({"op": "left", "member": member})])
 	return actions
 
+func _rate_ok(peer: int, nbytes: int, now_ms: int) -> bool:
+	var entry: Array = _peer_rate.get(peer, [])
+	if entry.is_empty() or now_ms < int(entry[0]) or now_ms - int(entry[0]) >= 1000:
+		entry = [now_ms, 0, 0]
+	entry[1] = int(entry[1]) + 1
+	entry[2] = int(entry[2]) + nbytes
+	_peer_rate[peer] = entry
+	return int(entry[1]) <= PEER_MAX_PACKETS_PER_SEC and int(entry[2]) <= PEER_MAX_BYTES_PER_SEC
+
 func handle(peer: int, channel: int, mode: int, bytes: PackedByteArray, now_ms: int) -> Array:
+	if not _rate_ok(peer, bytes.size(), now_ms):
+		refused += 1
+		return _cut(peer)
 	if RelayFrame.is_op(bytes):
 		return _op(peer, RelayFrame.decode_op(bytes), now_ms)
 	if not room_of_peer.has(peer):
@@ -286,17 +304,18 @@ func register_reflexive(token: String, target: int, host: String, port: int,
 	keys[client_id] = key
 	var host_cand: Dictionary = cands["%d>%d" % [1, client_id]]
 	var client_cand: Dictionary = cands["%d>%d" % [client_id, 1]]
+	var same_nat := str(host_cand["host"]) != "" and str(host_cand["host"]) == str(client_cand["host"])
 	return [
 		["send", int(members[1]), 0, MultiplayerPeer.TRANSFER_MODE_RELIABLE,
 			RelayFrame.encode_op({"op": "punch", "member": client_id,
 				"host": str(client_cand["host"]), "port": int(client_cand["port"]),
 				"local_host": str(client_cand["local_host"]), "local_port": int(client_cand["local_port"]),
-				"key": key})],
+				"same_nat": same_nat, "key": key})],
 		["send", int(members[client_id]), 0, MultiplayerPeer.TRANSFER_MODE_RELIABLE,
 			RelayFrame.encode_op({"op": "punch", "member": 1,
 				"host": str(host_cand["host"]), "port": int(host_cand["port"]),
 				"local_host": str(host_cand["local_host"]), "local_port": int(host_cand["local_port"]),
-				"key": key})],
+				"same_nat": same_nat, "key": key})],
 	]
 
 func _mint_key() -> String:

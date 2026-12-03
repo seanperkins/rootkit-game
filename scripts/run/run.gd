@@ -930,6 +930,12 @@ func _on_peer_left(id: int) -> void:
 	if _session.role == NetworkSession.Role.HOST:
 		if _transport != null and _transport.slot_of_peer.has(id):
 			request_park(int(_transport.slot_of_peer[id]))
+		var hi := 0
+		while hi < _pending_hello.size():
+			if int(_pending_hello[hi][1]) == id:
+				_pending_hello.remove_at(hi)
+			else:
+				hi += 1
 		if not _session.reconnect.is_empty() and int(_session.reconnect["peer"]) == id:
 			abort_reconnect()
 	elif _session.role == NetworkSession.Role.CLIENT:
@@ -1154,6 +1160,8 @@ func accept_reconnect(body: Dictionary, peer: int) -> int:
 		return -1
 	var slot := es.admit(body, peer)
 	if slot < 0 or slot_state[slot] != SlotState.ABSENT or _parked_health[slot] < 0.0:
+		if slot >= 0:
+			es.remove_peer(peer)
 		if _transport != null:
 			_transport.drop_peer(peer)
 		return -1
@@ -1452,8 +1460,13 @@ func evaluate_end_check() -> String:
 	var c := es.end_check_tick
 	if c < 0 or not es.end_reports.has(local_slot):
 		return ""
+	var overdue := lockstep.executed > c + Lockstep.RING / 2
 	for s in SessionRules.MAX_PLAYERS:
 		if slot_state[s] != SlotState.ABSENT and not es.end_reports.has(s):
+			if overdue:
+				# A connected peer stopped responding to the ending barrier past
+				# half a ring: park it so the session cannot deadlock forever.
+				request_park(s)
 			return ""
 	var mine: Array = es.end_reports[local_slot]
 	var targets := PackedInt32Array()
@@ -2065,7 +2078,26 @@ func _physics_process(_dt: float) -> void:
 	# A returnee holds everything until the host's snapshot lands: its state
 	# is whatever it was when the link broke, and nothing may build on it.
 	if _session.reconnecting:
+		if _transport != null:
+			_transport.flush_outbound()
 		return
+	var stepped := _advance_lockstep_tick()
+	# Bounded catch-up: if a live networked peer fell behind the party after a
+	# local hitch, every other LIVE peer has already submitted `executed + delay`,
+	# so `ready(executed + delay)` is true. Step at most one extra tick per frame
+	# to close the gap without stalling teammates or spiraling CPU.
+	if stepped and _transport != null and not external_drive \
+			and not _session.reconnecting and not _session.terminated and not _session.ended \
+			and lockstep.delay > 0 and lockstep.ready(lockstep.executed + lockstep.delay):
+		_snapshot_render_state()
+		_poll_local_input()
+		if _transport.is_host:
+			_transport.flush_relay(lockstep.executed + lockstep.delay)
+		_advance_lockstep_tick()
+	if _transport != null:
+		_transport.flush_outbound()
+
+func _advance_lockstep_tick() -> bool:
 	_roster_step()
 
 	# INPUT APPLICATION, above the world guard. The ring decides whether this
@@ -2080,7 +2112,7 @@ func _physics_process(_dt: float) -> void:
 	_recovery_step()
 	_ending_step()
 	if _session.terminated:
-		return
+		return false
 	if not lockstep.ready(lockstep.executed) or _holding_for_snapshot():
 		_stalled_ticks += 1
 		_stalled_total += 1
@@ -2094,7 +2126,7 @@ func _physics_process(_dt: float) -> void:
 		if _stalled_ticks % 6 == 0:
 			for s in lockstep.missing(lockstep.executed):
 				_stall_slots[s] = int(_stall_slots.get(s, 0)) + 6
-		return
+		return false
 	_stalled_ticks = 0
 	_netlog.stepped(lockstep.executed)
 	tick = lockstep.executed
@@ -2121,6 +2153,7 @@ func _physics_process(_dt: float) -> void:
 	elif not (paused or (user_paused and solo) or not alive or won or _session.ended):
 		_step_world()
 	_report_checksum()
+	return true
 
 ## The periodic checksum: every CHECKSUM_INTERVAL consumed ticks, in a session,
 ## hash the executed state and report it — to the local ring, so this peer's

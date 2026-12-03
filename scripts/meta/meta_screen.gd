@@ -96,6 +96,7 @@ var _update_quit_btn: Button
 var _update_move_btn: Button
 var _session: NetworkSession = null
 var _transport: Transport = null
+var _last_lobby_net_sig := ""
 var _menu_music: AudioStreamPlayer
 var _ui_sfx: Node
 var _ui_ready := false
@@ -818,7 +819,8 @@ func _start_hosting(relay: bool) -> void:
 	add_child(_transport)
 	var err: Error
 	if relay:
-		err = _transport.host_relayed(_session)
+		var ep := Transport.relay_endpoint()
+		err = _transport.host_relayed(_session, str(ep["host"]), int(ep["port"]), int(ep["punch_port"]))
 	else:
 		err = _transport.host(SessionRules.DEFAULT_PORT, _session)
 	if err != OK:
@@ -859,7 +861,8 @@ func _join() -> void:
 	var relay := _wants_relay(addr)
 	var err: Error
 	if relay:
-		err = _transport.join_relayed(addr, _session)
+		var ep := Transport.relay_endpoint()
+		err = _transport.join_relayed(addr, _session, str(ep["host"]), int(ep["port"]), int(ep["punch_port"]))
 	else:
 		err = _transport.join(addr, SessionRules.DEFAULT_PORT, _session)
 	if err != OK:
@@ -971,6 +974,34 @@ func _process(_dt: float) -> void:
 	while not _session.inbox.is_empty():
 		var msg: Dictionary = _session.inbox.pop_front()
 		_handle(int(msg["kind"]), msg["body"], int(msg["peer"]))
+		if _session == null or _transport == null:
+			return
+	_sync_lobby_rtt()
+
+func _max_lobby_rtt() -> int:
+	if _transport == null:
+		return 0
+	var worst := 0
+	for v in _transport.ping_ms.values():
+		worst = maxi(worst, int(v))
+	return worst
+
+func _sync_lobby_rtt() -> void:
+	if _session == null or _transport == null:
+		return
+	if _session.role == NetworkSession.Role.HOST:
+		_session.lobby_rtt_ms = _max_lobby_rtt()
+	var parts := PackedStringArray()
+	for row in _session.lobby_rows:
+		var s := int(row["slot"])
+		var rtt := int(_transport.ping_ms.get(s, -1))
+		var pid := int(_transport.peer_of_slot.get(s, -1))
+		var direct := _transport.relayed and pid > 0 and _transport.direct_to(pid)
+		parts.append("%d:%d:%d" % [s, rtt, 1 if direct else 0])
+	var sig := ",".join(parts)
+	if sig != _last_lobby_net_sig:
+		_last_lobby_net_sig = sig
+		_refresh_players()
 
 func _handle(kind: int, body: Dictionary, peer: int) -> void:
 	match kind:
@@ -1044,9 +1075,21 @@ func _refresh_players() -> void:
 		return
 	var lines := []
 	for row in _session.lobby_rows:
-		var tag := "  (you)" if int(row["slot"]) == _session.local_slot else ""
-		lines.append("slot %d   %s%s" % [int(row["slot"]),
-			row["name"] if String(row["name"]) != "" else "anonymous", tag + " / " + ProgramTable.NAMES[ProgramTable.index(row.get("program", "operator"))]])
+		var s := int(row["slot"])
+		var tag := "  (you)" if s == _session.local_slot else ""
+		var net_info := ""
+		if _transport != null and s != _session.local_slot:
+			var rtt := int(_transport.ping_ms.get(s, -1))
+			if rtt >= 0:
+				net_info += "  %dms" % rtt
+			if _transport.relayed:
+				var pid := int(_transport.peer_of_slot.get(s, -1))
+				if pid > 0:
+					net_info += " [direct]" if _transport.direct_to(pid) else " [relay]"
+		lines.append("slot %d   %s%s%s" % [s,
+			row["name"] if String(row["name"]) != "" else "anonymous",
+			tag + " / " + ProgramTable.NAMES[ProgramTable.index(row.get("program", "operator"))],
+			net_info])
 	_players.text = "\n".join(lines)
 
 ## Hand the live session and its connection to the run and replace the scene.
@@ -1054,6 +1097,13 @@ func _refresh_players() -> void:
 ## lobby and the game.
 func _launch_session() -> void:
 	_stop_menu_music()
+	if _transport != null:
+		if _transport.peer_left.is_connected(_on_peer_left):
+			_transport.peer_left.disconnect(_on_peer_left)
+		if _transport.peer_joined.is_connected(_on_connected_to_host):
+			_transport.peer_joined.disconnect(_on_connected_to_host)
+		if _transport.room_ready.is_connected(_on_room_ready):
+			_transport.room_ready.disconnect(_on_room_ready)
 	var run: Node2D = load("res://scenes/run.tscn").instantiate()
 	run.configure_session(_session)
 	remove_child(_transport)
@@ -1170,11 +1220,13 @@ func _start() -> void:
 		return
 	_session.lobby_turbo = _selected_turbo()
 	_session.lobby_security = _selected_security()
+	_session.lobby_rtt_ms = _max_lobby_rtt()
 	var desc := _session.start()
 	if desc.is_empty():
 		_link_status.text = "the lobby could not be frozen into a session"
 		return
 	_transport.send_control(Protocol.Message.START, 0, {"descriptor": desc, "slot": -1})
+	_transport.flush_outbound()
 	_transport.poll()
 	_launch_session()
 

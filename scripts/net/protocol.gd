@@ -29,6 +29,11 @@ const INPUT_BODY := 29            # move f32 x2, aim f32 x2, card, target, offer
 const RELAY_RECORD := 34          # slot u8 + tick i32 + INPUT_BODY
 const RELAY_CHECKSUM := 13        # slot u8 + tick i32 + hash i64
 const RELAY_MAX_RECORDS := 255
+## Magic header ("RKZ1" little-endian u32) for ZSTD-compressed SNAPSHOT wire
+## payloads, followed by an unsigned 32-bit LE uncompressed length <= SNAPSHOT_MAX.
+const SNAPSHOT_ZSTD_MAGIC := 0x315A4B52
+const SNAPSHOT_ZSTD_HEADER := 8
+const SNAPSHOT_COMPRESS_MIN := 64
 
 ## How far past the last announced tick a boundary must sit: delay plus a
 ## margin so every correct peer can still reach it in order.
@@ -118,8 +123,12 @@ static func valid_tick(kind: int, tick: int, context: Dictionary) -> bool:
 		Message.CHECKSUM:
 			return tick >= executed - Lockstep.RING and tick < executed + Lockstep.RING
 		Message.RESYNC, Message.END_CHECK:
-			return tick >= executed + delay + BOUNDARY_MARGIN \
-				and tick <= executed + Lockstep.RING
+			# The host schedules boundaries at host.executed + delay + BOUNDARY_MARGIN,
+			# which guarantees the boundary sits in every live client's future even if
+			# the client has advanced up to `delay + 1` ticks while the message was in
+			# flight. The receiver therefore requires [executed, executed + RING], not
+			# its own scheduling margin on top.
+			return tick >= executed and tick <= executed + Lockstep.RING
 	return true
 
 # ---------------------------------------------------------------- input ---
@@ -238,7 +247,40 @@ static func decode_checksum(body: PackedByteArray) -> Dictionary:
 # ------------------------------------------------------------- snapshot ---
 
 static func encode_snapshot(session_id: int, tick: int, bytes: PackedByteArray) -> PackedByteArray:
-	return encode(Message.SNAPSHOT, session_id, tick, bytes)
+	var payload := bytes
+	if bytes.size() >= SNAPSHOT_COMPRESS_MIN and bytes.size() <= SessionRules.SNAPSHOT_MAX:
+		var compressed := bytes.compress(FileAccess.COMPRESSION_ZSTD)
+		if not compressed.is_empty() and SNAPSHOT_ZSTD_HEADER + compressed.size() < bytes.size():
+			var b := StreamPeerBuffer.new()
+			b.big_endian = false
+			b.put_u32(SNAPSHOT_ZSTD_MAGIC)
+			b.put_u32(bytes.size())
+			b.put_data(compressed)
+			payload = b.data_array
+	return encode(Message.SNAPSHOT, session_id, tick, payload)
+
+## Decode a SNAPSHOT wire body (ZSTD-framed or raw), enforcing SNAPSHOT_MAX
+## before any decompression allocation. Returns empty on any violation.
+static func decode_snapshot(body: PackedByteArray) -> PackedByteArray:
+	if body.is_empty() or body.size() > SessionRules.SNAPSHOT_MAX:
+		return PackedByteArray()
+	if body.size() >= SNAPSHOT_ZSTD_HEADER \
+			and body[0] == 0x52 and body[1] == 0x4B \
+			and body[2] == 0x5A and body[3] == 0x31:
+		var b := StreamPeerBuffer.new()
+		b.big_endian = false
+		b.data_array = body.slice(4, SNAPSHOT_ZSTD_HEADER)
+		var raw_size := b.get_u32()
+		if raw_size <= 0 or raw_size > SessionRules.SNAPSHOT_MAX:
+			return PackedByteArray()
+		var comp := body.slice(SNAPSHOT_ZSTD_HEADER)
+		if comp.is_empty():
+			return PackedByteArray()
+		var out := comp.decompress(raw_size, FileAccess.COMPRESSION_ZSTD)
+		if out.size() != raw_size:
+			return PackedByteArray()
+		return out
+	return body
 
 # -------------------------------------------------------------- control ---
 
@@ -259,19 +301,19 @@ static func decode_control(kind: int, tick: int, body: PackedByteArray) -> Dicti
 	var out := {}
 	match kind:
 		Message.HELLO:
-			if int(_num(raw.get("protocol", -1))) != SessionRules.PROTOCOL:
+			if _int(raw.get("protocol", -1), -1) != SessionRules.PROTOCOL:
 				return {}
 			var name = raw.get("name", "")
 			if typeof(name) != TYPE_STRING or name.length() > SessionRules.NAME_MAX:
 				return {}
-			var slot := int(_num(raw.get("slot", -1)))
+			var slot := _int(raw.get("slot", -1), -2)
 			if slot < -1 or slot >= SessionRules.MAX_PLAYERS:
 				return {}
 			var version = raw.get("version", "")
 			if typeof(version) != TYPE_STRING or version.length() > SessionRules.VERSION_MAX:
 				return {}
 			out = {"protocol": SessionRules.PROTOCOL, "name": name,
-				"session_id": int(_num(raw.get("session_id", 0))), "slot": slot,
+				"session_id": _int(raw.get("session_id", 0), 0), "slot": slot,
 				"counters": SaveGame.sanitise_session_counters(raw.get("counters", null)),
 				"program": ProgramTable.clean(raw.get("program", "operator")),
 				"version": version}
@@ -279,26 +321,26 @@ static func decode_control(kind: int, tick: int, body: PackedByteArray) -> Dicti
 			var desc := NetworkSession.validate_descriptor(raw.get("descriptor", null))
 			if desc.is_empty():
 				return {}
-			var slot := int(_num(raw.get("slot", -1)))
+			var slot := _int(raw.get("slot", -1), -2)
 			if slot < -1 or slot >= SessionRules.MAX_PLAYERS:
 				return {}
 			out = {"descriptor": desc, "slot": slot}
 		Message.RESYNC:
 			out = {"clears_end": bool(raw.get("clears_end", false))}
 		Message.ABSENT, Message.PRESENT, Message.LEAVE:
-			var slot := int(_num(raw.get("slot", -1)))
+			var slot := _int(raw.get("slot", -1), -1)
 			if slot < 0 or slot >= SessionRules.MAX_PLAYERS:
 				return {}
 			out = {"slot": slot}
 		Message.END_CANDIDATE, Message.END:
-			var outcome := int(_num(raw.get("outcome", -1)))
+			var outcome := _int(raw.get("outcome", -1), -1)
 			if outcome < 0 or outcome >= NetworkSession.Outcome.size():
 				return {}
-			out = {"outcome": outcome, "hash": int(_num(raw.get("hash", 0)))}
+			out = {"outcome": outcome, "hash": _int(raw.get("hash", 0), 0)}
 		Message.END_CHECK:
 			out = {}
 		Message.PING, Message.PONG:
-			var t := int(_num(raw.get("t", 0)))
+			var t := _int(raw.get("t", 0), -1)
 			if t < 0:
 				return {}
 			out = {"t": t}
@@ -317,8 +359,10 @@ static func decode_control(kind: int, tick: int, body: PackedByteArray) -> Dicti
 	out["tick"] = tick
 	return out
 
-static func _num(v) -> float:
-	if typeof(v) != TYPE_FLOAT and typeof(v) != TYPE_INT:
-		return -1.0
-	var f := float(v)
-	return f if is_finite(f) else -1.0
+static func _int(v, fallback: int = -1) -> int:
+	if typeof(v) == TYPE_INT:
+		return int(v)
+	if typeof(v) == TYPE_FLOAT:
+		var f := float(v)
+		return int(f) if is_finite(f) else fallback
+	return fallback

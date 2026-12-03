@@ -18,6 +18,7 @@ func _init() -> void:
 	punch_hostile_input_ignored()
 	punch_idempotent_reregistration()
 	punch_cleanup_on_member_reuse()
+	punch_same_nat_and_rate_limit()
 	print("")
 	if failures == 0: print("  PASS — all cases")
 	else: print("  FAIL — %d assertion(s)" % failures)
@@ -212,8 +213,10 @@ func punch_star_pairing() -> void:
 		[pc.get("op", ""), int(pc.get("member", -1)), pc.get("host", ""), int(pc.get("port", -1)),
 			pc.get("local_host", ""), int(pc.get("local_port", -1))],
 		["punch", 1, "1.2.3.4", 6001, "192.168.1.5", 50001])
-	_check("the punch op is exactly the seven contracted fields, no more",
-		[ph.keys().size(), pc.keys().size()], [7, 7])
+	_check("distinct public IPs mark same_nat false",
+		[bool(ph.get("same_nat", true)), bool(pc.get("same_nat", true))], [false, false])
+	_check("the punch op is exactly the eight contracted fields, no more",
+		[ph.keys().size(), pc.keys().size()], [8, 8])
 	var key_h := str(ph.get("key", ""))
 	var key_c := str(pc.get("key", ""))
 	_check("both sides get the same 128-bit handshake secret",
@@ -332,3 +335,29 @@ func punch_cleanup_on_member_reuse() -> void:
 	var key2 := str(RelayFrame.decode_op(_sends_to(resettled, 10)[0][4]).get("key", ""))
 	_check("the new occupant of member 2 punches anew with a fresh secret",
 		key2.length() == 32 and key2 != key1, true)
+
+func punch_same_nat_and_rate_limit() -> void:
+	var r := RelayRooms.new(14)
+	r.connect_peer(10, 0)
+	var made := r.handle(10, CH, MODE, _op({"op": "create", "protocol": SessionRules.RELAY_PROTOCOL}), 0)
+	var t1: String = _first_op(made).get("token", "")
+	var code: String = _first_op(made).get("code", "")
+	r.connect_peer(11, 0)
+	var j2 := r.handle(11, CH, MODE, _op({"op": "join", "code": code, "protocol": SessionRules.RELAY_PROTOCOL}), 0)
+	var t2: String = _first_op(j2).get("token", "")
+	# Same public IP -> same_nat == true so peers try LAN first.
+	r.register_reflexive(t1, 2, "203.0.113.5", 6001, "192.168.1.10", 50001)
+	var paired := r.register_reflexive(t2, 1, "203.0.113.5", 6002, "192.168.1.11", 50002)
+	var to_host: Dictionary = RelayFrame.decode_op(_sends_to(paired, 10)[0][4])
+	var to_cli: Dictionary = RelayFrame.decode_op(_sends_to(paired, 11)[0][4])
+	_check("same public IP sets same_nat on host punch", bool(to_host.get("same_nat", false)), true)
+	_check("same public IP sets same_nat on client punch", bool(to_cli.get("same_nat", false)), true)
+	# Flooding past PEER_MAX_PACKETS_PER_SEC inside 1 second cuts the sender.
+	var payload := RelayFrame.route(1, PackedByteArray([9, 9, 9]))
+	var cut := false
+	for k in RelayRooms.PEER_MAX_PACKETS_PER_SEC + 5:
+		var acts := r.handle(11, CH, MODE, payload, 100)
+		if _drops(acts).has(11):
+			cut = true
+			break
+	_check("a flooding peer is cut by the rate limiter", cut, true)

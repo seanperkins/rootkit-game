@@ -22,5 +22,8 @@ func _initialize() -> void:
 	print("relay: listening on UDP %d" % port)
 
 func _process(_dt: float) -> bool:
-	_server.poll(Time.get_ticks_msec())
+	if not _server.poll(Time.get_ticks_msec()):
+		# Avoid spinning 100% of a vCPU core when the relay is idle while
+		# keeping active forwarding latency under ~1-2 ms.
+		OS.delay_msec(1)
 	return false

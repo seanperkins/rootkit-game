@@ -216,6 +216,10 @@ var lobby_timeout := SessionRules.CHOICE_TIMEOUT_TICKS
 var lobby_version := ""
 var lobby_turbo: bool = false
 var lobby_security: int = 0
+## Host's measured worst-case lobby RTT across connected peers in ms (0 when
+## unmeasured). When positive, lobby_descriptor() raises the starting delay so
+## 2-player WAN/relayed links are not starved by a roster-scaled floor.
+var lobby_rtt_ms := 0
 
 ## Open a lobby as host: this profile takes slot 0.
 static func host_lobby(profile: Dictionary, session_id: int, seed_value: int,
@@ -273,7 +277,7 @@ func admit(hello: Dictionary, peer: int) -> int:
 		if int(hello.get("session_id", -1)) != int(descriptor.get("session_id", -2)):
 			return -1
 		var want := int(hello.get("slot", -1))
-		if profile(want).is_empty():
+		if want == local_slot or profile(want).is_empty():
 			return -1
 		peer_slots[peer] = want
 		return want
@@ -310,7 +314,7 @@ func lobby_descriptor(turbo = null, security_level: int = -1) -> Dictionary:
 	return validate_descriptor({
 		"protocol": SessionRules.PROTOCOL, "session_id": lobby_session_id,
 		"seed": lobby_seed,
-		"delay": _starting_delay(lobby_delay, lobby_rows.size()),
+		"delay": rtt_delay(lobby_rtt_ms, lobby_delay, lobby_rows.size()),
 		"choice_timeout": lobby_timeout,
 		"version": lobby_version,
 		"turbo": use_turbo,
@@ -329,6 +333,19 @@ static func _starting_delay(base: int, players: int) -> int:
 	var n := clampi(players, 1, SessionRules.MAX_PLAYERS)
 	var half := SessionRules.MAX_PLAYERS - 1
 	return (2 * base * (n - 1) + half) / (2 * half)
+
+## RTT-aware starting delay. When no RTT has been measured (`max_rtt_ms <= 0`),
+## falls back to `_starting_delay(base, players)`. With a live measurement and
+## more than one player, raises the delay to `ceil(max_rtt_ms / 16.67ms) + 1`
+## ticks (clamped to `[2, DEFAULT_DELAY + 4]`) so a 2-player WAN or relayed
+## session does not stall at 1-2 ticks of headroom. Pure integer math.
+static func rtt_delay(max_rtt_ms: int, base: int, players: int) -> int:
+	var floor_d := _starting_delay(base, players)
+	if players <= 1 or max_rtt_ms <= 0:
+		return floor_d
+	@warning_ignore("integer_division")
+	var needed := (max_rtt_ms * 60 + 999) / 1000 + 1
+	return clampi(maxi(floor_d, needed), 2, SessionRules.DEFAULT_DELAY + 4)
 
 ## Host: freeze. From here the roster is immutable and new joiners are refused.
 func start() -> Dictionary:
@@ -418,16 +435,16 @@ static func solo_descriptor(profile: Dictionary, seed: int,
 static func validate_descriptor(raw) -> Dictionary:
 	if typeof(raw) != TYPE_DICTIONARY:
 		return {}
-	if int(_num(raw.get("protocol", -1), -1.0)) != SessionRules.PROTOCOL:
+	if _int(raw.get("protocol", -1), -1) != SessionRules.PROTOCOL:
 		return {}
 	if not _is_number(raw.get("seed", null)):
 		return {}
 	if not _is_number(raw.get("session_id", 0)):
 		return {}
-	var delay := int(_num(raw.get("delay", -1), -1.0))
+	var delay := _int(raw.get("delay", -1), -1)
 	if delay < 0 or delay > SessionRules.DEFAULT_DELAY + 4:
 		return {}
-	var timeout := int(_num(raw.get("choice_timeout", -1), -1.0))
+	var timeout := _int(raw.get("choice_timeout", -1), -1)
 	if timeout < 0:
 		return {}
 	var version = raw.get("version", "")
@@ -457,7 +474,7 @@ static func validate_descriptor(raw) -> Dictionary:
 	for row in roster:
 		if typeof(row) != TYPE_DICTIONARY:
 			return {}
-		var slot := int(_num(row.get("slot", -1), -1.0))
+		var slot := _int(row.get("slot", -1), -1)
 		if slot < 0 or slot >= SessionRules.MAX_PLAYERS:
 			return {}
 		if seen_slots.has(slot):
@@ -474,8 +491,8 @@ static func validate_descriptor(raw) -> Dictionary:
 	clean_roster.sort_custom(func(a, b): return a["slot"] < b["slot"])
 	return {
 		"protocol": SessionRules.PROTOCOL,
-		"session_id": int(_num(raw.get("session_id", 0), 0.0)),
-		"seed": int(_num(raw.get("seed", 0), 0.0)),
+		"session_id": _int(raw.get("session_id", 0), 0),
+		"seed": _int(raw.get("seed", 0), 0),
 		"delay": delay,
 		"choice_timeout": timeout,
 		"version": version,
@@ -514,8 +531,10 @@ static func _is_number(v) -> bool:
 		return false
 	return is_finite(float(v))
 
-static func _num(v, fallback: float) -> float:
-	if typeof(v) != TYPE_FLOAT and typeof(v) != TYPE_INT:
-		return fallback
-	var f := float(v)
-	return f if is_finite(f) else fallback
+static func _int(v, fallback: int) -> int:
+	if typeof(v) == TYPE_INT:
+		return int(v)
+	if typeof(v) == TYPE_FLOAT:
+		var f := float(v)
+		return int(f) if is_finite(f) else fallback
+	return fallback
