@@ -24,7 +24,7 @@ func make_run(players: int = 4) -> Node2D:
 func drive(r: Node2D, choices: Dictionary = {}) -> void:
 	for s in r._live_slots():
 		var pick: int = choices.get(s, -1)
-		var seq: int = r._offer_open[s].get("seq", -1)
+		var seq: int = r.offers.open[s].get("seq", -1)
 		r.lockstep.submit(s, r.lockstep.executed, Vector2.ZERO, pick, -1, seq)
 	r._physics_process(DT)
 

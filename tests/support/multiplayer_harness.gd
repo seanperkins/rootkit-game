@@ -53,7 +53,7 @@ func teardown() -> void:
 ## The choice slot `s` makes for its open offer, as every peer sees it: the
 ## first option, always. Identical on every peer because the offer state is.
 func _choice_for(r: Node2D, s: int) -> Vector3i:
-	var open: Dictionary = r._offer_open[s]
+	var open: Dictionary = r.offers.open[s]
 	if open.is_empty():
 		return Vector3i(-1, -1, -1)
 	return Vector3i(0, 0, int(open["seq"]))

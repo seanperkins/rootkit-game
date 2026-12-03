@@ -1584,7 +1584,7 @@ func _process(d: float) -> void:
 				if v >= 0:
 					counts[v] += 1
 			_route_status.text = "BALLOTS / route 1: %d   route 2: %d   route 3: %d" % counts
-			var offer: Dictionary = run._offer_open[run.local_slot]
+			var offer: Dictionary = run.offers.open[run.local_slot]
 			if not offer.is_empty() and int(offer["kind"]) == run.OfferKind.ROUTE:
 				var deadline: int = offer["deadline"]
 				if deadline >= 0:
@@ -1637,7 +1637,7 @@ func _on_route() -> void:
 		fit.add_theme_color_override("font_color", Color(0.4, 0.9, 1.0))
 		body.add_child(fit)
 		var button := Button.new()
-		var ballot: Dictionary = run._offer_open[run.local_slot]
+		var ballot: Dictionary = run.offers.open[run.local_slot]
 		button.disabled = ballot.is_empty() or int(ballot.get("kind", -1)) != run.OfferKind.ROUTE
 		button.text = " ballot submitted" if button.disabled and run.route_votes[run.local_slot] == i else (" waiting for party" if button.disabled else " vote for this route")
 		button.set_meta("base", button.text)

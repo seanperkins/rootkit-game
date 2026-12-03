@@ -98,6 +98,7 @@ const BOTNET_BASE_RATIO := 0.6
 
 signal level_up_offered(cards: Array)
 signal fusion_offered(matches: Array)
+signal fusion_compiled(display_name: String)
 ## The local slot has resolved its offer and is waiting on `unresolved` others.
 signal offer_waiting(unresolved: int)
 signal run_ended(won: bool, salvage: int)
@@ -261,13 +262,13 @@ var _execute_immune_type := PackedByteArray()
 var blocks := Blocks.new()
 var _block_rng := RandomNumberGenerator.new()
 
-enum CardMode { NORMAL, SEEDED, RANK_ONLY }
+const CardMode := OfferManager.CardMode
 
 ## How often a block that cannot fuse still hands you the module you are closest
 ## to needing. Twenty EXACT triples over a 35-module table are not reachable by
 ## drawing at random — the targeted card is not a bonus, it is the delivery
 ## mechanism, so the weight is high on purpose.
-const TARGETED_ODDS := 0.70
+const TARGETED_ODDS := OfferManager.TARGETED_ODDS
 
 ## The LOCAL slot's open fusion offer as [exploit_index, Recipe] pairs, decoded
 ## from primitive offer state for presentation. Never simulation state itself.
@@ -315,7 +316,7 @@ var _rec_offers: PackedInt32Array
 # input record whose `offer` field names the open sequence; a stale or bad
 # choice is no choice. The card/fusion SIGNALS are presentation notices derived
 # from this state for the local slot, never the state itself.
-enum OfferKind { LEVEL, SEEDED, RANK_ONLY, FUSION, ROUTE }
+const OfferKind := OfferManager.OfferKind
 signal route_offered()
 
 # One optional operation per subnet: vault, relay, upload. Completion is latched.
@@ -340,12 +341,7 @@ const OPS_RADIUS := 90.0
 const RELAY_RADIUS := 210.0
 const OPS_NAMES := ["VAULT BREACH", "RELAY HIJACK", "UPLOAD ESCORT"]
 
-var _offer_seq: PackedInt32Array
-var _offer_open: Array = []      # per slot: {seq, kind, contents, deadline} or {}
-var _offer_queue: Array = []     # per slot: Array of the same rows, deadline -1
-## True while a level-up ROUND is in progress: every LIVE slot was given a LEVEL
-## offer and not all have resolved. pending_levels counts rounds still owed.
-var _round_open := false
+var offers := OfferManager.new()
 ## Module encoding for offer contents. Modules are addressed by their index in
 ## ModuleTable.all(), cached ONCE here because that call builds fresh objects
 ## every time; fused modules by recipe index; -1 is the salvage card.
@@ -357,7 +353,7 @@ var _tracer_index := 0
 var _is_miniboss_type: PackedByteArray
 var _homing_sin: PackedFloat64Array
 var _homing_cos: PackedFloat64Array
-const FUSED_BASE := -2
+const FUSED_BASE := OfferManager.FUSED_BASE
 ## Out of the entity grid, and therefore untouchable and harmless.
 ## How lit each enemy is from a hit landed this tick, decayed in _age_fx and
 ## read by the renderer. Per-enemy, so it needs BOTH halves of the slot
@@ -495,7 +491,9 @@ var _spawned_before := 0
 var _banked: Array = []
 
 var level := 1
+const XP_SCALE := 20
 var xp := 0
+var _xp_rem: int = 0
 const SENTINEL_CAPTURE_RADIUS := 90.0
 const SENTINEL_CAPTURE_TIME := 7.0
 const SENTINEL_DRAIN_RATE := 1.5
@@ -1732,15 +1730,12 @@ func _allocate_slots() -> void:
 	_unlocked = []; _unlocked.resize(n)
 	loadouts = []; loadouts.resize(n)
 	resolved = []; resolved.resize(n * GID_STRIDE)
-	_offer_seq = PackedInt32Array(); _offer_seq.resize(n)
-	_offer_open = []; _offer_open.resize(n)
-	_offer_queue = []; _offer_queue.resize(n)
+	offers.reset(n)
+	_xp_rem = 0
 	for s in n:
 		_banked[s] = {&"salvage": 0, &"kills": 0, &"flips": 0}
 		_sheet[s] = PlayerStats.BASE.duplicate()
 		_unlocked[s] = []
-		_offer_open[s] = {}
-		_offer_queue[s] = []
 	_rec_moves = PackedVector2Array(); _rec_moves.resize(n)
 	_rec_aims = PackedVector2Array(); _rec_aims.resize(n)
 	_rec_cards = PackedInt32Array(); _rec_cards.resize(n)
@@ -1774,6 +1769,8 @@ func _derive_roster() -> void:
 		player_health[s] = _sheet[s][&"integrity"]
 		pickup_radius[s] = _sheet[s][&"pickup_radius"]
 		_unlocked[s] = SaveGame.unlocked_modules_from(counters)
+		var buffs: Dictionary = counters.get("buffs", {})
+		offers.init_slot_charges(s, int(buffs.get("draft_control", 0)))
 	alive = _any_live()
 
 func _any_live() -> bool:
@@ -3318,7 +3315,7 @@ func _step6_detect(dt: float) -> void:
 			if shards.state[sj] != Population.ALIVE:
 				continue
 			shards.state[sj] = Population.DEAD
-			_gain_xp(1)
+			_gain_xp(1, s)
 
 func _damage_player(slot: int, amount: float) -> void:
 	# Triggers BEFORE the subtraction, so an on_damage_taken ward is up for the
@@ -4172,6 +4169,17 @@ func _bank_progress(with_salvage: bool) -> void:
 			continue
 		_bank_slot(slot, with_salvage)
 
+## Salvage earned since the highest per-slot bank watermark in this run. Paid
+## rerolls may spend only this unbanked margin, so persistent save.json is never
+## debited on a later clear or loss.
+func spendable_salvage() -> int:
+	var max_banked := 0
+	for s in SessionRules.MAX_PLAYERS:
+		if loadouts[s] == null:
+			continue
+		max_banked = maxi(max_banked, int(_banked[s][&"salvage"]))
+	return maxi(0, salvage - max_banked)
+
 ## One slot's bank event — its death — seen identically by every peer: the
 ## slot's watermark advances on all of them, and the process that owns the slot
 ## persists the delta. Nothing here branches on which peer this is except the
@@ -4179,11 +4187,11 @@ func _bank_progress(with_salvage: bool) -> void:
 func _bank_slot(slot: int, with_salvage: bool) -> void:
 	var b: Dictionary = _banked[slot]
 	if slot == local_slot:
-		var s := (salvage - int(b[&"salvage"])) if with_salvage else 0
-		SaveGame.bank(s, kills[slot] - int(b[&"kills"]),
+		var ds := maxi(0, salvage - int(b[&"salvage"])) if with_salvage else 0
+		SaveGame.bank(ds, kills[slot] - int(b[&"kills"]),
 			flips[slot] - int(b[&"flips"]))
 	if with_salvage:
-		b[&"salvage"] = salvage
+		b[&"salvage"] = maxi(int(b[&"salvage"]), salvage)
 	b[&"kills"] = kills[slot]
 	b[&"flips"] = flips[slot]
 
@@ -4281,11 +4289,7 @@ func _step2e_blocks(dt: float) -> void:
 func _block_payout(holder: int) -> void:
 	if holder < 0:
 		return
-	var lo: Loadout = loadouts[holder]
-	var matches := []
-	for m in lo.matched_recipes():
-		if lo.can_fuse(m[0], m[1].fused):
-			matches.append(m)
+	var pairs := _fusion_pairs(holder)
 
 	# The offer is SIMULATION state, entered unconditionally. It used to depend on
 	# fusion_offered.get_connections() being non-empty, so a headless peer with no
@@ -4293,18 +4297,9 @@ func _block_payout(holder: int) -> void:
 	# happened. Presentation OBSERVES the pending offer; it does not gate it, and
 	# resolution is a deterministic input (auto-resolving on timeout), never a
 	# live signal connection.
-	if not matches.is_empty():
-		# The fusion offer is a per-slot offer to the HOLDER, encoded as
-		# (exploit index, recipe index) pairs.
-		var pairs := PackedInt32Array()
-		for m in matches:
-			var ri := int(_recipe_index.get(m[1].fused.id, -1))
-			if ri >= 0:
-				pairs.append(int(m[0]))
-				pairs.append(ri)
-		if not pairs.is_empty():
-			_open_offer(holder, OfferKind.FUSION, pairs)
-			return
+	if not pairs.is_empty():
+		_open_offer(holder, OfferKind.FUSION, pairs)
+		return
 
 	var seed_m := _targeted_module(holder)
 	if seed_m != null and _card_rng[holder].randf() < TARGETED_ODDS:
@@ -4337,30 +4332,38 @@ func _block_heal(holder: int) -> bool:
 
 ## The module that would do the most for the build right now: one that completes
 ## a recipe a row is a single module short of, or failing that one that fills a
-## slot keeping a row inert. The near-miss search itself lives in RecipeTable —
-## it is a question about recipes, and the arena has no business knowing a
-## recipe's shape. This only filters by what is unlocked and placeable.
+## slot keeping a row inert. Both loops filter against offers.banished[slot] and
+## _eligible_pool(slot, OfferKind.SEEDED), skipping banished or ineligible
+## candidates and continuing to search.
 func _targeted_module(slot: int) -> Module:
-	var mods := ModuleTable.by_id()
 	var lo: Loadout = loadouts[slot]
-	var unlocked := {}
-	for m in _unlocked[slot]:
-		unlocked[m.id] = true
+	if lo == null:
+		return null
+	var elig := _eligible_pool(slot, OfferKind.SEEDED)
+	var elig_by_id := {}
+	for entry in elig:
+		var m: Module = entry[0]
+		if m != null:
+			elig_by_id[m.id] = m
 	for ex in lo.exploits:
 		var want := RecipeTable.near_miss(ex)
-		if want == &"" or not unlocked.has(want):
+		if want == &"" or not elig_by_id.has(want):
 			continue
-		var cand: Module = mods[want]
-		if not lo.legal_targets(cand).is_empty():
-			return cand
+		var cand: Module = elig_by_id[want]
+		if offers.is_banished(slot, _encode_card(cand)):
+			continue
+		return cand
 	# Nothing is one short: fall back to anything that un-inerts a row.
 	for ex in lo.exploits:
 		if not ex.is_incomplete():
 			continue
 		var need := Module.Slot.VECTOR if ex.vector == null else Module.Slot.TRIGGER
 		for m in _unlocked[slot]:
-			if m.slot == need and not lo.legal_targets(m).is_empty():
-				return m
+			if m.slot != need or not elig_by_id.has(m.id):
+				continue
+			if offers.is_banished(slot, _encode_card(m)):
+				continue
+			return m
 	return null
 
 ## All LIVE footprints fit inside the powered pad. No unopened arena exists
@@ -4492,8 +4495,14 @@ static func _xp_for(lvl: int) -> int:
 	var late := maxi(0, supported - 20)
 	return int(round(float(5 + 3 * (supported - 1)) * XP_SLOWDOWN)) + (late * late + 1) / 2
 
-func _gain_xp(n: int) -> void:
-	xp += n
+func _gain_xp(n: int, collector: int = -1) -> void:
+	var scale: int = XP_SCALE
+	if collector >= 0 and collector < _sheet.size():
+		scale += roundi((float(_sheet[collector].get(&"xp_gain", 1.0)) - 1.0) * float(XP_SCALE))
+	var total: int = _xp_rem + n * scale
+	var whole: int = total / XP_SCALE
+	_xp_rem = total % XP_SCALE
+	xp += whole
 	feel.emit("pickup")
 	while xp >= xp_needed:
 		xp -= xp_needed
@@ -4513,15 +4522,19 @@ func _gain_xp(n: int) -> void:
 	_settle_offers()
 	emit_signal("stats_changed")
 
-## The unlocked table, plus every fused module the loadout currently holds.
-## Fused modules are never in ModuleTable — they enter the pool only by being
-## owned, and legal_targets then offers the single slot holding one, as a
-## rank-up. That is how a fused weapon climbs 1->5 like anything else.
-func _card_pool(slot: int) -> Array:
-	var lo: Loadout = loadouts[slot]
+## The unlocked table, plus every fused module `lo` currently holds, excluding
+## banished card codes. Fused modules are never in ModuleTable — they enter the
+## pool only by being owned, and legal_targets then offers the single slot
+## holding one, as a rank-up.
+func _card_pool_for(lo: Loadout, unlocked: Array, banished_codes: PackedInt32Array) -> Array:
 	var pool := []
+	if lo == null:
+		return pool
 	var seen := {}
-	for m in _unlocked[slot]:
+	for m in unlocked:
+		var code := _encode_card(m)
+		if banished_codes.has(code):
+			continue
 		var targets := lo.legal_targets(m)
 		if targets.is_empty():
 			continue          # nothing legal: not worth a card slot
@@ -4530,6 +4543,9 @@ func _card_pool(slot: int) -> Array:
 	for ex in lo.exploits:
 		if not ex.head_is_fused() or seen.has(ex.vector.module.id):
 			continue
+		var code := _encode_card(ex.vector.module)
+		if banished_codes.has(code):
+			continue
 		var ft := lo.legal_targets(ex.vector.module)
 		if ft.is_empty():
 			continue          # already at max rank
@@ -4537,21 +4553,42 @@ func _card_pool(slot: int) -> Array:
 		pool.append([ex.vector.module, ft])
 	return pool
 
-## The slot the open card or fusion offer belongs to — its pool, its RNG, and
-## the loadout a choice lands in. Per-slot offer queues are a later task; this
-## is the single open offer's owner.
+## Mode-aware eligible card pool shared by initial draws, queue promotion,
+## rerolls, banishes, targeted seeds, and open-card snapshot validation.
+func _eligible_pool_for(lo: Loadout, unlocked: Array,
+		banished_codes: PackedInt32Array, kind: int) -> Array:
+	var pool := _card_pool_for(lo, unlocked, banished_codes)
+	if kind == OfferKind.RANK_ONLY:
+		var ranked := []
+		for entry in pool:
+			var only := []
+			for t in entry[1]:
+				if t.action == Loadout.Rule.RANK_UP:
+					only.append(t)
+			if not only.is_empty():
+				ranked.append([entry[0], only])
+		if not ranked.is_empty():
+			return ranked
+	return pool
+
+func _eligible_pool(slot: int, kind: int) -> Array:
+	return _eligible_pool_for(loadouts[slot], _unlocked[slot], offers.banished[slot], kind)
+
+func _card_pool(slot: int) -> Array:
+	return _card_pool_for(loadouts[slot], _unlocked[slot], offers.banished[slot])
+
 # ------------------------------------------------------- offer machinery ---
 
 ## Encode a card as a table index: a module's index in the cached table, a
 ## fused module as FUSED_BASE - recipe index, the salvage card as -1.
 func _encode_card(m: Module) -> int:
 	if m == null:
-		return -1
+		return OfferManager.SALVAGE_CODE
 	if _module_index.has(m.id):
 		return int(_module_index[m.id])
 	if _recipe_index.has(m.id):
 		return FUSED_BASE - int(_recipe_index[m.id])
-	return -1
+	return OfferManager.SALVAGE_CODE
 
 ## The Module a card index names, or null for the salvage card or a bad index.
 func _decode_card(code: int) -> Module:
@@ -4574,48 +4611,113 @@ static func _target_index(targets: Array, t) -> int:
 			return k
 	return -1
 
+func _live_mask() -> PackedByteArray:
+	var mask := PackedByteArray()
+	mask.resize(SessionRules.MAX_PLAYERS)
+	for s in SessionRules.MAX_PLAYERS:
+		mask[s] = 1 if slot_state[s] == SlotState.LIVE else 0
+	return mask
+
+func _fusion_pairs(slot: int) -> PackedInt32Array:
+	var pairs := PackedInt32Array()
+	var lo: Loadout = loadouts[slot]
+	if lo == null:
+		return pairs
+	for m in lo.matched_recipes():
+		if lo.can_fuse(m[0], m[1].fused):
+			var ri := int(_recipe_index.get(m[1].fused.id, -1))
+			if ri >= 0:
+				pairs.append(int(m[0]))
+				pairs.append(ri)
+	return pairs
+
+func _enqueue_offer(slot: int, row: Dictionary) -> void:
+	var timeout := int(_session.descriptor.get("choice_timeout", 0))
+	if offers.enqueue(slot, row, tick, timeout):
+		paused = true
+		if slot == local_slot:
+			_emit_local_offer()
+
 ## Issue an offer to a slot: opened at once if the slot has none open, queued
-## behind the open one otherwise. Sequence numbers are per slot and strictly
-## increasing, so a choice can name exactly one offer.
-func _open_offer(slot: int, kind: int, contents: PackedInt32Array) -> void:
-	_offer_seq[slot] += 1
-	var row := {"seq": _offer_seq[slot], "kind": kind, "contents": contents,
-		"deadline": -1}
-	if (_offer_open[slot] as Dictionary).is_empty():
-		_open_now(slot, row)
-	else:
-		(_offer_queue[slot] as Array).append(row)
+## behind the open one otherwise. Sequence numbers are allocated when a row
+## enters open[slot] or mutates in place.
+func _open_offer(slot: int, kind: int, contents: PackedInt32Array,
+		rarities: PackedInt32Array = PackedInt32Array(), in_round: bool = false) -> void:
+	var row := OfferManager.make_row(kind, contents, rarities, in_round)
+	_enqueue_offer(slot, row)
 	_settle_offers()
 
-## Make a row the slot's open offer, stamping the deadline from THIS tick.
-func _open_now(slot: int, row: Dictionary) -> void:
+## Pop and revalidate the front queued offer for `slot`, then install it in
+## `offers.open[slot]` with a fresh sequence number and deadline.
+func _promote_next(slot: int) -> void:
+	var q: Array = offers.queue[slot]
+	if q.is_empty():
+		return
+	var row: Dictionary = q.pop_front()
+	var kind := int(row["kind"])
+	var in_round := bool(row.get("in_round", false))
+	if kind == OfferKind.FUSION:
+		var pairs := _fusion_pairs(slot)
+		if not pairs.is_empty():
+			row["contents"] = pairs
+			row["rarities"] = PackedInt32Array()
+		else:
+			var new_kind := OfferKind.LEVEL if in_round else OfferKind.RANK_ONLY
+			var draw := _draw_cards(slot, new_kind)
+			row = OfferManager.make_row(new_kind, draw["contents"], draw["rarities"], in_round)
+	elif kind == OfferKind.LEVEL or kind == OfferKind.SEEDED or kind == OfferKind.RANK_ONLY:
+		var elig := _eligible_pool(slot, kind)
+		var elig_codes := {}
+		for entry in elig:
+			elig_codes[_encode_card(entry[0])] = true
+		var contents: PackedInt32Array = (row["contents"] as PackedInt32Array).duplicate()
+		var rarities: PackedInt32Array = (row["rarities"] as PackedInt32Array).duplicate()
+		if rarities.size() != contents.size():
+			rarities.resize(contents.size())
+		var seen := {}
+		for k in contents.size():
+			var code := int(contents[k])
+			if code == OfferManager.SALVAGE_CODE:
+				rarities[k] = OfferManager.Rarity.STANDARD
+				continue
+			if offers.is_banished(slot, code) or not elig_codes.has(code) or seen.has(code):
+				var exclude := PackedInt32Array()
+				for m in contents.size():
+					if m != k and contents[m] != OfferManager.SALVAGE_CODE:
+						exclude.append(contents[m])
+				var rep := _draw_replacement(slot, kind, exclude)
+				contents[k] = rep.x
+				rarities[k] = rep.y
+			if contents[k] != OfferManager.SALVAGE_CODE:
+				seen[contents[k]] = true
+		row["contents"] = contents
+		row["rarities"] = rarities
+	row["paid_rerolls"] = 0
 	var timeout := int(_session.descriptor.get("choice_timeout", 0))
-	row["deadline"] = (tick + timeout) if timeout > 0 else -1
-	_offer_open[slot] = row
+	offers.open_now(slot, row, tick, timeout)
 	paused = true
 	if slot == local_slot:
 		_emit_local_offer()
 
-## Resolve the slot's open offer and open the next queued one, if any.
+## Resolve the slot's open offer and promote the next queued one, if any.
 func _resolve_offer(slot: int) -> void:
-	_offer_open[slot] = {}
-	var q: Array = _offer_queue[slot]
-	if not q.is_empty():
-		_open_now(slot, q.pop_front())
+	offers.open[slot] = {}
+	if not (offers.queue[slot] as Array).is_empty():
+		_promote_next(slot)
 	elif slot == local_slot:
 		_emit_local_offer()
 	_settle_offers()
 
 ## Apply a slot's choice record against its open offer. A record naming any
 ## other sequence, an out-of-range card, or an out-of-range target is NO
-## choice: it is consumed and the offer stays open. A valid choice lands in the
-## slot's own loadout and resolves the offer.
+## choice: it is consumed and the offer stays open.
 func _apply_choice(slot: int, card: int, target: int, offer: int) -> void:
-	var open: Dictionary = _offer_open[slot]
+	var open: Dictionary = offers.open[slot]
 	if open.is_empty() or offer != int(open["seq"]):
 		return
+	var kind := int(open["kind"])
 	var contents: PackedInt32Array = open["contents"]
-	if int(open["kind"]) == OfferKind.ROUTE:
+	if kind == OfferKind.ROUTE:
 		if card < 0 or card >= 3 or not route_pending or target != -1 or route_voters[slot] == 0 or route_votes[slot] >= 0:
 			return
 		route_votes[slot] = card
@@ -4623,57 +4725,140 @@ func _apply_choice(slot: int, card: int, target: int, offer: int) -> void:
 		_finish_route_vote()
 		emit_signal("stats_changed")
 		return
-	if int(open["kind"]) == OfferKind.FUSION:
-		if card == -2:
-			salvage += 25
-		elif card >= 0 and card * 2 + 1 < contents.size():
+	if kind == OfferKind.FUSION:
+		if card == OfferManager.CHOICE_DECLINE:
+			if bool(open.get("in_round", false)):
+				var draw := _draw_cards(slot, OfferKind.LEVEL)
+				var row := OfferManager.make_row(OfferKind.LEVEL, draw["contents"], draw["rarities"], true)
+				var timeout := int(_session.descriptor.get("choice_timeout", 0))
+				offers.open_now(slot, row, tick, timeout)
+				if slot == local_slot:
+					_emit_local_offer()
+				emit_signal("stats_changed")
+				return
+			salvage += OfferManager.DECLINE_SALVAGE
+			_resolve_offer(slot)
+			emit_signal("stats_changed")
+			return
+		if card >= 0 and card * 2 + 1 < contents.size():
 			var ex_i := contents[card * 2]
 			var ri := contents[card * 2 + 1]
 			if ri < 0 or ri >= _recipes.size():
 				return
 			var lo: Loadout = loadouts[slot]
-			if not lo.can_fuse(ex_i, _recipes[ri].fused):
+			if lo == null or not lo.can_fuse(ex_i, _recipes[ri].fused):
 				return
-			lo.fuse(ex_i, _recipes[ri].fused)
+			var fused_mod: Module = _recipes[ri].fused
+			lo.fuse(ex_i, fused_mod)
 			_recompile(slot)
-		else:
+			hitstop_ticks = maxi(hitstop_ticks, SessionRules.HITSTOP_TICKS)
+			feel.emit("fusion_complete")
+			feel.add_trauma(0.55)
+			var gold := Color(1.8, 1.45, 0.35)
+			_fx.append([FxKind.PULSE, player_pos[slot], Vector2.RIGHT, 220.0, FX_LIFE * 3.0, gold])
+			_fx.append([FxKind.BLAST, player_pos[slot], Vector2.RIGHT, 110.0, FX_LIFE * 2.0, gold])
+			emit_signal("fusion_compiled", fused_mod.display_name)
+			_resolve_offer(slot)
+			emit_signal("stats_changed")
 			return
-	else:
-		if card == -2:
-			salvage += 25
-		elif card >= 0 and card < contents.size():
-			var m := _decode_card(contents[card])
-			if m == null:
-				salvage += 50
-			else:
-				var targets := (loadouts[slot] as Loadout).legal_targets(m)
-				if target < 0 or target >= targets.size():
-					return
-				var t = targets[target]
-				(loadouts[slot] as Loadout).place_at(m, t.exploit, t.slot)
-				_recompile(slot)
-		else:
+		return
+	# Card offers: LEVEL, SEEDED, RANK_ONLY.
+	if card == OfferManager.CHOICE_DECLINE:
+		salvage += OfferManager.DECLINE_SALVAGE
+		_resolve_offer(slot)
+		emit_signal("stats_changed")
+		return
+	if card == OfferManager.CHOICE_REROLL:
+		if target != -1:
 			return
-	_resolve_offer(slot)
-	emit_signal("stats_changed")
+		if offers.rerolls_left[slot] > 0:
+			offers.rerolls_left[slot] -= 1
+		else:
+			var paid := int(open.get("paid_rerolls", 0))
+			if paid >= OfferManager.PAID_REROLL_MAX:
+				return
+			var cost := OfferManager.reroll_cost(paid)
+			if spendable_salvage() < cost:
+				return
+			salvage -= cost
+			open["paid_rerolls"] = paid + 1
+		var draw := _draw_cards(slot, kind)
+		open["contents"] = draw["contents"]
+		open["rarities"] = draw["rarities"]
+		open["seq"] = offers.allocate_seq(slot)
+		var timeout := int(_session.descriptor.get("choice_timeout", 0))
+		open["deadline"] = (tick + timeout) if timeout > 0 else -1
+		if slot == local_slot:
+			_emit_local_offer()
+		emit_signal("stats_changed")
+		return
+	if card == OfferManager.CHOICE_BANISH:
+		if offers.banishes_left[slot] <= 0 or target < 0 or target >= contents.size():
+			return
+		var code := int(contents[target])
+		if not OfferManager.is_banishable_code(code, _modules.size(), _recipes.size()):
+			return
+		offers.add_banish(slot, code)
+		offers.banishes_left[slot] -= 1
+		var exclude := PackedInt32Array()
+		for k in contents.size():
+			if k != target and contents[k] != OfferManager.SALVAGE_CODE:
+				exclude.append(contents[k])
+		var rep := _draw_replacement(slot, kind, exclude)
+		var next_contents := contents.duplicate()
+		var rarities: PackedInt32Array = (open["rarities"] as PackedInt32Array).duplicate()
+		if rarities.size() != next_contents.size():
+			rarities.resize(next_contents.size())
+		next_contents[target] = rep.x
+		rarities[target] = rep.y
+		open["contents"] = next_contents
+		open["rarities"] = rarities
+		open["seq"] = offers.allocate_seq(slot)
+		var timeout := int(_session.descriptor.get("choice_timeout", 0))
+		open["deadline"] = (tick + timeout) if timeout > 0 else -1
+		if slot == local_slot:
+			_emit_local_offer()
+		emit_signal("stats_changed")
+		return
+	if card >= 0 and card < contents.size():
+		var m := _decode_card(contents[card])
+		if m == null:
+			salvage += OfferManager.FALLBACK_SALVAGE
+		else:
+			var lo: Loadout = loadouts[slot]
+			var targets := lo.legal_targets(m)
+			if target < 0 or target >= targets.size():
+				return
+			var t = targets[target]
+			var rarities: PackedInt32Array = open.get("rarities", PackedInt32Array())
+			var rarity := int(rarities[card]) if card < rarities.size() else OfferManager.Rarity.STANDARD
+			var overflow := lo.place_at(m, t.exploit, t.slot, rarity + 1)
+			if overflow > 0:
+				salvage += overflow * OfferManager.OVERFLOW_SALVAGE
+			_recompile(slot)
+		_resolve_offer(slot)
+		emit_signal("stats_changed")
+		return
 
 ## Resolve a slot's open offer to its FIRST option: card zero into its first
 ## legal target, or the first fusion match. Used by deadlines and by slot exit.
 func _apply_first(slot: int) -> void:
-	var open: Dictionary = _offer_open[slot]
+	var open: Dictionary = offers.open[slot]
 	if open.is_empty():
 		return
-	_apply_choice(slot, 0, -1 if int(open["kind"]) == OfferKind.ROUTE else 0, int(open["seq"]))
+	var seq := int(open["seq"])
+	var kind := int(open["kind"])
+	_apply_choice(slot, 0, -1 if kind == OfferKind.ROUTE or kind == OfferKind.FUSION else 0, seq)
 	# A first card with no legal target (an empty pool) is a decline.
-	if not (_offer_open[slot] as Dictionary).is_empty() \
-			and int(_offer_open[slot]["seq"]) == int(open["seq"]):
-		_apply_choice(slot, -2, -1, int(open["seq"]))
+	if not (offers.open[slot] as Dictionary).is_empty() \
+			and int(offers.open[slot]["seq"]) == seq:
+		_apply_choice(slot, OfferManager.CHOICE_DECLINE, -1, seq)
 
 ## Any slot unresolved at its deadline takes its first option. Solo has no
 ## timeout; a session's is a descriptor parameter.
 func _resolve_deadlines() -> void:
 	for s in SessionRules.MAX_PLAYERS:
-		var open: Dictionary = _offer_open[s]
+		var open: Dictionary = offers.open[s]
 		if open.is_empty():
 			continue
 		var dl := int(open["deadline"])
@@ -4687,71 +4872,70 @@ func _resolve_offer_on_slot_exit(slot: int) -> void:
 	# a committed ballot survives. Returns never acquire another ballot.
 	if route_pending and route_voters[slot] != 0 and route_votes[slot] < 0:
 		route_votes[slot] = 0
-		var open: Dictionary = _offer_open[slot]
+		var open: Dictionary = offers.open[slot]
 		if not open.is_empty() and int(open["kind"]) == OfferKind.ROUTE:
 			_resolve_offer(slot)
-		var queued: Array = _offer_queue[slot]
-		_offer_queue[slot] = queued.filter(func(row): return int(row["kind"]) != OfferKind.ROUTE)
+		var queued: Array = offers.queue[slot]
+		offers.queue[slot] = queued.filter(func(row): return int(row["kind"]) != OfferKind.ROUTE)
 	var guard := 0
-	while not (_offer_open[slot] as Dictionary).is_empty() and guard < 64:
+	while not (offers.open[slot] as Dictionary).is_empty() and guard < 64:
 		_apply_first(slot)
 		guard += 1
-	(_offer_queue[slot] as Array).clear()
+	(offers.queue[slot] as Array).clear()
 	_settle_offers()
 	_finish_route_vote()
 
 ## The round bookkeeping and the pause flag, from primitive state. A round is
-## finished when no slot holds a LEVEL offer open or queued; then one owed
-## level is spent and, if more are owed, the next round opens on this same
+## finished when no LIVE slot holds an `in_round` offer open or queued; then one
+## owed level is spent and, if more are owed, the next round opens on this same
 ## tick. `paused` is simply "somebody has an offer open".
 func _settle_offers() -> void:
-	if _round_open and not _any_level_pending():
-		_round_open = false
+	if offers.round_open and not _any_level_pending():
+		offers.round_open = false
 		pending_levels = maxi(0, pending_levels - 1)
-	if pending_levels > 0 and not _round_open:
+	if pending_levels > 0 and not offers.round_open:
 		_open_round()
 	paused = _any_open_offer()
 
 func _any_open_offer() -> bool:
-	for s in SessionRules.MAX_PLAYERS:
-		if not (_offer_open[s] as Dictionary).is_empty():
-			return true
-	return false
+	return offers.has_any_open(_live_mask())
 
 func _any_level_pending() -> bool:
-	for s in SessionRules.MAX_PLAYERS:
-		var open: Dictionary = _offer_open[s]
-		if not open.is_empty() and int(open["kind"]) == OfferKind.LEVEL:
-			return true
-		for row in (_offer_queue[s] as Array):
-			if int(row["kind"]) == OfferKind.LEVEL:
-				return true
-	return false
+	return offers.has_any_in_round(_live_mask())
 
-## Open a level-up ROUND: every LIVE slot is offered three cards from its own
-## pool, shuffled by its own stream. With nobody LIVE the level stays owed.
+## Open a level-up ROUND: enroll every LIVE slot with `in_round = true` (FUSION
+## if any recipe is ready and legal, else LEVEL) BEFORE calling _settle_offers().
 func _open_round() -> void:
 	var live := _live_slots()
 	if live.is_empty():
 		return
-	_round_open = true
+	offers.round_open = true
 	for s in live:
-		_open_offer(s, OfferKind.LEVEL, _card_contents(s, CardMode.NORMAL, null))
+		var pairs := _fusion_pairs(s)
+		if not pairs.is_empty():
+			var row := OfferManager.make_row(OfferKind.FUSION, pairs, PackedInt32Array(), true)
+			_enqueue_offer(s, row)
+		else:
+			var draw := _draw_cards(s, OfferKind.LEVEL)
+			var row := OfferManager.make_row(OfferKind.LEVEL, draw["contents"], draw["rarities"], true)
+			_enqueue_offer(s, row)
+	_settle_offers()
 
 ## Rebuild the local slot's presentation payloads from its open offer and emit
 ## the matching notice, so the overlay follows primitive state — after an open,
 ## a resolve, a restore or a rebind alike.
 func _emit_local_offer() -> void:
-	var open: Dictionary = _offer_open[local_slot]
+	var open: Dictionary = offers.open[local_slot]
 	_pending_fusions = []
 	if open.is_empty():
 		emit_signal("offer_waiting", _unresolved_count())
 		return
 	var contents: PackedInt32Array = open["contents"]
-	if int(open["kind"]) == OfferKind.ROUTE:
+	var kind := int(open["kind"])
+	if kind == OfferKind.ROUTE:
 		emit_signal("route_offered")
 		return
-	if int(open["kind"]) == OfferKind.FUSION:
+	if kind == OfferKind.FUSION:
 		var matches := []
 		var k := 0
 		while k * 2 + 1 < contents.size():
@@ -4764,9 +4948,19 @@ func _emit_local_offer() -> void:
 		return
 	var cards := []
 	var lo: Loadout = loadouts[local_slot]
-	for code in contents:
+	var rarities: PackedInt32Array = open.get("rarities", PackedInt32Array())
+	var max_rarity := OfferManager.Rarity.STANDARD
+	for idx in contents.size():
+		var code := contents[idx]
 		var m := _decode_card(code)
-		cards.append([m, lo.legal_targets(m) if m != null else []])
+		var r := int(rarities[idx]) if idx < rarities.size() else OfferManager.Rarity.STANDARD
+		if r > max_rarity:
+			max_rarity = r
+		cards.append([m, lo.legal_targets(m) if m != null else [], r])
+	if max_rarity == OfferManager.Rarity.EPIC:
+		feel.emit("card_epic")
+	elif max_rarity == OfferManager.Rarity.RARE:
+		feel.emit("card_rare")
 	emit_signal("level_up_offered", cards)
 
 ## How many LIVE slots still hold an open offer — the "waiting for N" count.
@@ -4774,37 +4968,20 @@ func _unresolved_count() -> int:
 	var n := 0
 	for s in SessionRules.MAX_PLAYERS:
 		if slot_state[s] == SlotState.LIVE \
-				and not (_offer_open[s] as Dictionary).is_empty():
+				and not (offers.open[s] as Dictionary).is_empty():
 			n += 1
 	return n
 
-## Three cards for a slot, as encoded contents: its pool, filtered for a
-## rank-only draw, shuffled by ITS stream, seeded module first if asked, padded
-## with the salvage card.
-func _card_contents(slot: int, mode: int, seed_module: Module) -> PackedInt32Array:
-	var pool := _card_pool(slot)
-	if mode == CardMode.RANK_ONLY:
-		# Filter the TARGETS, not just the entries: a whole entry kept because
-		# it contains a rank-up would leave its EMPTY_SLOT and REPLACE choices
-		# on the card, so the screen would be a guaranteed-rank-AVAILABLE screen
-		# rather than a guaranteed rank. An empty result falls through to the
-		# ordinary pool on purpose — an ordinary draw beats an empty screen.
-		var ranked := []
-		for entry in pool:
-			var only := []
-			for t in entry[1]:
-				if t.action == Loadout.Rule.RANK_UP:
-					only.append(t)
-			if not only.is_empty():
-				ranked.append([entry[0], only])
-		if not ranked.is_empty():
-			pool = ranked
+## Draw 3 encoded card codes and their deterministic rarities for `slot` from
+## its mode-aware eligible pool.
+func _draw_cards(slot: int, kind: int, seed_module: Module = null) -> Dictionary:
+	var pool := _eligible_pool(slot, kind)
 	# Seeded so a run reproduces exactly from a bug report, and from the OWNING
 	# slot's stream so one player's card screen cannot perturb another's draws.
 	for i in range(pool.size() - 1, 0, -1):
 		var j: int = _card_rng[slot].randi_range(0, i)
 		var tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp
-	if mode == CardMode.SEEDED and seed_module != null:
+	if kind == OfferKind.SEEDED and seed_module != null:
 		# Front of the deck, not an extra card: the screen still shows three.
 		for i in pool.size():
 			if pool[i][0] != null and pool[i][0].id == seed_module.id:
@@ -4816,8 +4993,26 @@ func _card_contents(slot: int, mode: int, seed_module: Module) -> PackedInt32Arr
 			break
 		out.append(_encode_card(entry[0]))
 	while out.size() < 3:
-		out.append(-1)                  # salvage card fallback
-	return out
+		out.append(OfferManager.SALVAGE_CODE)
+	var rarities := PackedInt32Array()
+	for code in out:
+		rarities.append(OfferManager.roll_rarity(code, _card_rng[slot]))
+	return {"contents": out, "rarities": rarities}
+
+## Draw one replacement card code + rarity from `_eligible_pool(slot, kind)`,
+## excluding `exclude` (typically the other shown card codes).
+func _draw_replacement(slot: int, kind: int, exclude: PackedInt32Array) -> Vector2i:
+	var pool := _eligible_pool(slot, kind)
+	var candidates := PackedInt32Array()
+	for entry in pool:
+		var code := _encode_card(entry[0])
+		if code == OfferManager.SALVAGE_CODE or exclude.has(code):
+			continue
+		candidates.append(code)
+	if candidates.is_empty():
+		return Vector2i(OfferManager.SALVAGE_CODE, OfferManager.Rarity.STANDARD)
+	var pick := candidates[_card_rng[slot].randi_range(0, candidates.size() - 1)]
+	return Vector2i(pick, OfferManager.roll_rarity(pick, _card_rng[slot]))
 
 ## Offer one slot a card draw of the given mode. Level-up ROUNDS go through
 ## _open_round; this is the per-slot path a block payout takes, and the one the
@@ -4829,7 +5024,8 @@ func _offer_cards(slot: int, mode: int = CardMode.NORMAL,
 		kind = OfferKind.SEEDED
 	elif mode == CardMode.RANK_ONLY:
 		kind = OfferKind.RANK_ONLY
-	_open_offer(slot, kind, _card_contents(slot, mode, seed_module))
+	var draw := _draw_cards(slot, kind, seed_module)
+	_open_offer(slot, kind, draw["contents"], draw["rarities"], false)
 
 # --------------------------------------------- the local choice surface ---
 #
@@ -4839,7 +5035,7 @@ func _offer_cards(slot: int, mode: int = CardMode.NORMAL,
 # card pick a deterministic input rather than a callback.
 
 func choose_card(m, target) -> void:
-	var open: Dictionary = _offer_open[local_slot]
+	var open: Dictionary = offers.open[local_slot]
 	if open.is_empty() or int(open["kind"]) in [OfferKind.FUSION, OfferKind.ROUTE]:
 		return
 	var contents: PackedInt32Array = open["contents"]
@@ -4859,22 +5055,44 @@ func choose_card(m, target) -> void:
 	_local_choice = Vector3i(card, ti, int(open["seq"]))
 
 func decline_card() -> void:
-	var open: Dictionary = _offer_open[local_slot]
+	var open: Dictionary = offers.open[local_slot]
 	if open.is_empty() or int(open["kind"]) in [OfferKind.FUSION, OfferKind.ROUTE]:
 		return
-	_local_choice = Vector3i(-2, -1, int(open["seq"]))
+	_local_choice = Vector3i(OfferManager.CHOICE_DECLINE, -1, int(open["seq"]))
+
+func reroll_offer() -> void:
+	var open: Dictionary = offers.open[local_slot]
+	if open.is_empty() or int(open["kind"]) in [OfferKind.FUSION, OfferKind.ROUTE]:
+		return
+	_local_choice = Vector3i(OfferManager.CHOICE_REROLL, -1, int(open["seq"]))
+
+func banish_card(card_index: int) -> void:
+	var open: Dictionary = offers.open[local_slot]
+	if open.is_empty() or int(open["kind"]) in [OfferKind.FUSION, OfferKind.ROUTE]:
+		return
+	var contents: PackedInt32Array = open["contents"]
+	if card_index < 0 or card_index >= contents.size():
+		return
+	if not OfferManager.is_banishable_code(contents[card_index], _modules.size(), _recipes.size()):
+		return
+	_local_choice = Vector3i(OfferManager.CHOICE_BANISH, card_index, int(open["seq"]))
 
 func choose_fusion(index: int) -> void:
-	var open: Dictionary = _offer_open[local_slot]
+	var open: Dictionary = offers.open[local_slot]
 	if open.is_empty() or int(open["kind"]) != OfferKind.FUSION:
 		return
 	_local_choice = Vector3i(index, -1, int(open["seq"]))
 
 func decline_fusion() -> void:
-	var open: Dictionary = _offer_open[local_slot]
+	var open: Dictionary = offers.open[local_slot]
 	if open.is_empty() or int(open["kind"]) != OfferKind.FUSION:
 		return
-	_local_choice = Vector3i(-2, -1, int(open["seq"]))
+	_local_choice = Vector3i(OfferManager.CHOICE_DECLINE, -1, int(open["seq"]))
+
+func is_round_fusion_open() -> bool:
+	var open: Dictionary = offers.open[local_slot]
+	return not open.is_empty() and int(open["kind"]) == OfferKind.FUSION \
+		and bool(open.get("in_round", false))
 
 func time_left() -> float:
 	return maxf(0.0, SpawnDirector.SUBNET_SECONDS - director.elapsed)
@@ -5699,7 +5917,7 @@ const MANIFEST_FILES := {
 	"rng_card0": "run", "rng_card1": "run", "rng_card2": "run", "rng_card3": "run",
 	"enemies": "population", "projectiles": "population", "shards": "population",
 	"botnet": "population", "hostiles": "population",
-	"terrain": "terrain", "blocks": "blocks",
+	"terrain": "terrain", "blocks": "blocks", "offers": "offer_manager",
 	"director": "director", "director_rng": "director",
 	"flow0": "flow_field", "flow1": "flow_field", "flow2": "flow_field",
 	"flow3": "flow_field", "lockstep": "lockstep",
@@ -5746,18 +5964,23 @@ func _build_manifest() -> void:
 	for prop in ["slot_state", "player_pos", "player_prev_pos", "player_vel",
 			"player_facing", "player_health", "player_iframe", "player_shield",
 			"_parked_health", "_low_armed", "_zone_slow_player", "kills", "flips",
-			"inputs", "aims", "_offer_seq"]:
+			"inputs", "aims"]:
 		f.append(["run", prop, SH, "", []])
 	f.append(["run", "@loadouts", SH, "", ["loadouts"]])
-	f.append(["run", "@offers", SH | VARLEN, "", ["_offer_open", "_offer_queue"]])
+	f.append(["offers", "seq", SH, "", []])
+	f.append(["offers", "@offers", SH | VARLEN, "", ["open", "queue"]])
+	f.append(["offers", "round_open", SH, "", []])
+	f.append(["offers", "rerolls_left", SH, "", []])
+	f.append(["offers", "banishes_left", SH, "", []])
+	f.append(["offers", "banished", SH, "", []])
 	f.append(["run", "@banked", SH, "", ["_banked"]])
 	f.append(["run", "@trigger_fires", SH | VARLEN, "", ["_trigger_fires"]])
 	for prop in ["_fire_acc", "_fire_cd", "_ward_left", "_shield_left",
 			"_zone_flips", "_zone_recharge"]:
 		f.append(["run", prop, SH | (VARLEN if prop.begins_with("_zone_") else 0), "", []])
 	# --- run scalars -----------------------------------------------------------
-	for prop in ["tick", "level", "xp", "xp_needed", "pending_levels", "paused",
-			"_round_open", "hitstop_ticks", "phase", "won", "subnet", "salvage",
+	for prop in ["tick", "level", "xp", "_xp_rem", "xp_needed", "pending_levels",
+			"paused", "hitstop_ticks", "phase", "won", "subnet", "salvage",
 			"_spawned_before", "collapse_left", "_corridor_collapse_ticks",
 			"_steer_phase", "_cycle_cursor"]:
 		f.append(["run", prop, SH, "", []])
@@ -5797,7 +6020,7 @@ func _build_manifest() -> void:
 			"enemies": "container; its fields are listed by population key",
 			"projectiles": "container", "shards": "container", "botnet": "container",
 			"hostiles": "container", "grid": "container; rebuilt before first read",
-			"terrain": "container", "blocks": "container", "queue": "container",
+			"terrain": "container", "blocks": "container", "offers": "state carried by OfferManager in STATE_FIELDS", "queue": "container",
 			"director": "container", "lockstep": "container",
 			"_flow": "container; each field is listed under flowN",
 			"_enemy_target": "scratch: decided in _behave before any read each tick",
@@ -5808,7 +6031,7 @@ func _build_manifest() -> void:
 			"_homing_cos": "derived: _rebuild_execute_table on recompile",
 			"_is_miniboss_type": "constant per enemy type",
 			"_execute_immune_type": "constant per enemy type",
-			"_pending_fusions": "presentation: derived from _offer_open by _emit_local_offer",
+			"_pending_fusions": "presentation: derived from offers.open by _emit_local_offer",
 			"_stalled_ticks": "transport liveness, local",
 			"_stalled_total": "diagnostics: counted above the guard, never read by it",
 			"_stall_slots": "diagnostics: attributed above the guard, never read by it",
@@ -5884,6 +6107,7 @@ func _build_manifest() -> void:
 			"just_voided": "filled and drained within one tick",
 		},
 		"blocks": {},
+		"offer_manager": {},
 		"director": {"waves": "constant"},
 		"flow_field": {"_queue": "scratch"},
 		"grid": {
@@ -5928,6 +6152,7 @@ func _manifest_object(key: String) -> Variant:
 		"hostiles": return hostiles
 		"terrain": return terrain
 		"blocks": return blocks
+		"offers": return offers
 		"director": return director
 		"director_rng": return director.rng
 		"lockstep": return lockstep
@@ -5992,30 +6217,7 @@ func _derived_get(key: String, prop: String) -> Variant:
 						ranks[k] = int(em.rank)
 			return [codes, ranks, fused]
 		"@offers":
-			var n := SessionRules.MAX_PLAYERS
-			var oseq := PackedInt32Array(); oseq.resize(n)
-			var okind := PackedInt32Array(); okind.resize(n); okind.fill(-1)
-			var odl := PackedInt32Array(); odl.resize(n)
-			var olen := PackedInt32Array(); olen.resize(n)
-			var oflat := PackedInt32Array()
-			var qslot := PackedInt32Array()
-			var qseq := PackedInt32Array()
-			var qkind := PackedInt32Array()
-			var qlen := PackedInt32Array()
-			var qflat := PackedInt32Array()
-			for s in n:
-				var open: Dictionary = _offer_open[s]
-				if not open.is_empty():
-					oseq[s] = int(open["seq"]); okind[s] = int(open["kind"])
-					odl[s] = int(open["deadline"])
-					var c: PackedInt32Array = open["contents"]
-					olen[s] = c.size(); oflat.append_array(c)
-				for row in (_offer_queue[s] as Array):
-					qslot.append(s); qseq.append(int(row["seq"]))
-					qkind.append(int(row["kind"]))
-					var qc: PackedInt32Array = row["contents"]
-					qlen.append(qc.size()); qflat.append_array(qc)
-			return [oseq, okind, odl, olen, oflat, qslot, qseq, qkind, qlen, qflat]
+			return offers.encode_rows()
 		"@banked":
 			var n := SessionRules.MAX_PLAYERS
 			var bs := PackedInt32Array(); bs.resize(n)
@@ -6083,28 +6285,7 @@ func _derived_set(key: String, prop: String, v) -> void:
 						last = e
 				lo.exploits = exploits.slice(0, last + 1)
 		"@offers":
-			var n := SessionRules.MAX_PLAYERS
-			var oseq: PackedInt32Array = v[0]; var okind: PackedInt32Array = v[1]
-			var odl: PackedInt32Array = v[2]; var olen: PackedInt32Array = v[3]
-			var oflat: PackedInt32Array = v[4]
-			var qslot: PackedInt32Array = v[5]; var qseq: PackedInt32Array = v[6]
-			var qkind: PackedInt32Array = v[7]; var qlen: PackedInt32Array = v[8]
-			var qflat: PackedInt32Array = v[9]
-			var at := 0
-			for s in n:
-				_offer_queue[s] = []
-				if okind[s] < 0:
-					_offer_open[s] = {}
-				else:
-					_offer_open[s] = {"seq": oseq[s], "kind": okind[s],
-						"contents": oflat.slice(at, at + olen[s]), "deadline": odl[s]}
-				at += olen[s]
-			var qat := 0
-			for k in qslot.size():
-				(_offer_queue[qslot[k]] as Array).append({"seq": qseq[k],
-					"kind": qkind[k], "contents": qflat.slice(qat, qat + qlen[k]),
-					"deadline": -1})
-				qat += qlen[k]
+			offers.decode_rows(v)
 		"@banked":
 			for s in SessionRules.MAX_PLAYERS:
 				_banked[s] = {&"salvage": v[0][s], &"kills": v[1][s], &"flips": v[2][s]}
@@ -6151,27 +6332,24 @@ func _derived_valid(prop: String, v) -> bool:
 					return false
 			return true
 		"@offers":
-			var n := SessionRules.MAX_PLAYERS
-			for i in 4:
-				if v[i].size() != n:
+			for s in SessionRules.MAX_PLAYERS:
+				var entry: Dictionary = v[s]
+				if entry.size() != 2 or not entry.has("open") or not entry.has("queue"):
 					return false
-			var total := 0
-			for s in n:
-				if v[1][s] < -1 or v[1][s] >= OfferKind.size() or v[3][s] < 0:
+				var o = entry["open"]
+				var q = entry["queue"]
+				if typeof(o) != TYPE_DICTIONARY or typeof(q) != TYPE_ARRAY:
 					return false
-				total += v[3][s]
-			if v[4].size() != total:
-				return false
-			var qn: int = v[5].size()
-			if v[6].size() != qn or v[7].size() != qn or v[8].size() != qn:
-				return false
-			var qtotal := 0
-			for k in qn:
-				if v[5][k] < 0 or v[5][k] >= n or v[7][k] < 0 \
-						or v[7][k] >= OfferKind.size() or v[8][k] < 0:
+				if (q as Array).size() > 64:
 					return false
-				qtotal += v[8][k]
-			return v[9].size() == qtotal
+				if not (o as Dictionary).is_empty() and not _valid_offer_row_shape(o):
+					return false
+				for qrow in (q as Array):
+					if typeof(qrow) != TYPE_DICTIONARY or (qrow as Dictionary).is_empty():
+						return false
+					if not _valid_offer_row_shape(qrow):
+						return false
+			return true
 		"@banked":
 			return v[0].size() == SessionRules.MAX_PLAYERS \
 				and v[1].size() == v[0].size() and v[2].size() == v[0].size()
@@ -6269,7 +6447,7 @@ func restore_state(bytes: PackedByteArray, after_tick: int) -> bool:
 	# Validate related fields together before constructing or writing anything.
 	var state := {}
 	for k in entries.size(): state[entries[k][0] + "." + entries[k][1]] = fields[k]
-	if not _valid_route_state(state) or not _valid_boss_state(state): return false
+	if not _valid_route_state(state) or not _valid_boss_state(state) or not _valid_offer_state(state, after_tick): return false
 	var incoming_subnet: int = state["run.subnet"]
 	var incoming_route: int = state["run.route_active"]
 	var ground := terrain
@@ -6363,12 +6541,52 @@ func _valid_value(key: String, prop: String, v) -> bool:
 				return v >= 1 and v <= SpawnDirector.CAMPAIGN_SUBNETS
 			"level":
 				return v >= 1 and v <= 1000000
+			"_xp_rem":
+				return typeof(v) == TYPE_INT and v >= 0 and v < XP_SCALE
+			"pending_levels":
+				return v >= 0 and v <= 1000000
+			"salvage":
+				return v >= 0
 			"tick":
 				return v >= 0
 			"_worm_id":
 				for w in v:
 					if w < 0:
 						return false
+	if key == "offers":
+		match prop:
+			"seq":
+				for x in v:
+					if x < 0 or x >= OfferManager.SEQ_MAX:
+						return false
+			"rerolls_left":
+				var rcap := OfferManager.starting_rerolls(SaveGame.BUFF_MAX)
+				for x in v:
+					if x < 0 or x > rcap:
+						return false
+			"banishes_left":
+				var bcap := OfferManager.starting_banishes(SaveGame.BUFF_MAX)
+				for x in v:
+					if x < 0 or x > bcap:
+						return false
+			"banished":
+				if typeof(v) != TYPE_ARRAY or (v as Array).size() != SessionRules.MAX_PLAYERS:
+					return false
+				var max_len := _modules.size() + _recipes.size()
+				for s in SessionRules.MAX_PLAYERS:
+					if typeof(v[s]) != TYPE_PACKED_INT32_ARRAY:
+						return false
+					var arr: PackedInt32Array = v[s]
+					if arr.size() > max_len:
+						return false
+					var seen := {}
+					for code in arr:
+						if not OfferManager.is_banishable_code(code, _modules.size(), _recipes.size()):
+							return false
+						if seen.has(code):
+							return false
+						seen[code] = true
+		return true
 	if key == "director" and prop == "rate_mult":
 		return is_finite(v) and v >= 0.85 and v <= SessionRules.MAX_PLAYERS * 1.25
 	if key == "terrain":
@@ -6563,7 +6781,7 @@ func _open_route_vote() -> void:
 		_open_offer(s, OfferKind.ROUTE, route_candidates.duplicate())
 
 func choose_route(index: int) -> void:
-	var open: Dictionary = _offer_open[local_slot]
+	var open: Dictionary = offers.open[local_slot]
 	if open.is_empty() or int(open["kind"]) != OfferKind.ROUTE or index < 0 or index >= 3:
 		return
 	_local_choice = Vector3i(index, -1, int(open["seq"]))
@@ -6664,23 +6882,20 @@ func _valid_route_state(state: Dictionary) -> bool:
 	if pending and (state["run.phase"] != Phase.CLEARED or state["run.subnet"] >= SpawnDirector.CAMPAIGN_SUBNETS or state["run.won"]): return false
 	if state["terrain.current"] != 0: return false
 	if state["run.room_claimed"] and not state["terrain.room_unlocked"]: return false
-	var offers: Array = state["run.@offers"]
+	var cand_offers: Array = state["offers.@offers"]
 	var seen := PackedInt32Array([0, 0, 0, 0])
-	var at := 0
 	for s in SessionRules.MAX_PLAYERS:
-		var length: int = offers[3][s]
-		if offers[1][s] == OfferKind.ROUTE:
-			if not pending or eligible[s] == 0 or votes[s] >= 0 or offers[4].slice(at, at + length) != candidates: return false
+		var entry: Dictionary = cand_offers[s]
+		var open: Dictionary = entry["open"]
+		if not open.is_empty() and int(open["kind"]) == OfferKind.ROUTE:
+			if not pending or eligible[s] == 0 or votes[s] >= 0 or (open["contents"] as PackedInt32Array) != candidates:
+				return false
 			seen[s] += 1
-		at += length
-	at = 0
-	for i in offers[5].size():
-		var s: int = offers[5][i]
-		var length: int = offers[8][i]
-		if offers[7][i] == OfferKind.ROUTE:
-			if not pending or eligible[s] == 0 or votes[s] >= 0 or offers[9].slice(at, at + length) != candidates: return false
-			seen[s] += 1
-		at += length
+		for qrow in (entry["queue"] as Array):
+			if int((qrow as Dictionary)["kind"]) == OfferKind.ROUTE:
+				if not pending or eligible[s] == 0 or votes[s] >= 0 or ((qrow as Dictionary)["contents"] as PackedInt32Array) != candidates:
+					return false
+				seen[s] += 1
 	var unresolved := 0
 	for s in SessionRules.MAX_PLAYERS:
 		if votes[s] >= 0 and eligible[s] == 0: return false
@@ -6688,6 +6903,216 @@ func _valid_route_state(state: Dictionary) -> bool:
 			if seen[s] != 1: return false
 			unresolved += 1
 	return not pending or unresolved > 0
+
+static func _valid_offer_row_shape(row: Dictionary) -> bool:
+	if row.size() != 7:
+		return false
+	if not (row.has("seq") and row.has("kind") and row.has("in_round")
+			and row.has("contents") and row.has("rarities")
+			and row.has("paid_rerolls") and row.has("deadline")):
+		return false
+	if typeof(row["seq"]) != TYPE_INT or typeof(row["kind"]) != TYPE_INT \
+			or typeof(row["in_round"]) != TYPE_BOOL \
+			or typeof(row["contents"]) != TYPE_PACKED_INT32_ARRAY \
+			or typeof(row["rarities"]) != TYPE_PACKED_INT32_ARRAY \
+			or typeof(row["paid_rerolls"]) != TYPE_INT \
+			or typeof(row["deadline"]) != TYPE_INT:
+		return false
+	var seq: int = row["seq"]
+	var kind: int = row["kind"]
+	var paid: int = row["paid_rerolls"]
+	if seq < 0 or seq >= OfferManager.SEQ_MAX:
+		return false
+	if kind < OfferKind.LEVEL or kind > OfferKind.ROUTE:
+		return false
+	if paid < 0 or paid > OfferManager.PAID_REROLL_MAX:
+		return false
+	return true
+
+func _build_candidate_loadouts(v: Array) -> Array:
+	var out := []
+	out.resize(SessionRules.MAX_PLAYERS)
+	var stride := GID_STRIDE * Exploit.SLOT_COUNT
+	var codes: PackedInt32Array = v[0]
+	var ranks: PackedInt32Array = v[1]
+	for s in SessionRules.MAX_PLAYERS:
+		if loadouts[s] == null:
+			out[s] = null
+			continue
+		var lo := Loadout.new()
+		lo.mult = (loadouts[s] as Loadout).mult.duplicate()
+		var exploits := []
+		var last := -1
+		for e in GID_STRIDE:
+			var ex := Exploit.new()
+			var any := false
+			for si in Exploit.SLOT_COUNT:
+				var k := s * stride + e * Exploit.SLOT_COUNT + si
+				var m := _decode_card(codes[k])
+				if m == null:
+					continue
+				var em := EquippedModule.new(m)
+				em.rank = ranks[k]
+				ex.set_at(si, em)
+				any = true
+			exploits.append(ex)
+			if any:
+				last = e
+		lo.exploits = exploits.slice(0, last + 1)
+		out[s] = lo
+	return out
+
+func _valid_offer_state(state: Dictionary, incoming_tick: int) -> bool:
+	var cand_loadouts := _build_candidate_loadouts(state["run.@loadouts"])
+	var cand_slot_state: PackedByteArray = state["run.slot_state"]
+	var cand_salvage: int = state["run.salvage"]
+	var cand_banked_salvage: PackedInt32Array = (state["run.@banked"] as Array)[0]
+	var cand_pending_levels: int = state["run.pending_levels"]
+	var cand_paused: bool = state["run.paused"]
+	var cand_seq: PackedInt32Array = state["offers.seq"]
+	var cand_rows: Array = state["offers.@offers"]
+	var cand_round_open: bool = state["offers.round_open"]
+	var cand_banished: Array = state["offers.banished"]
+	var timeout := int(_session.descriptor.get("choice_timeout", 0))
+
+	for s in SessionRules.MAX_PLAYERS:
+		var bs: int = cand_banked_salvage[s]
+		if bs < 0 or bs > cand_salvage:
+			return false
+		var lo: Loadout = cand_loadouts[s]
+		var barr: PackedInt32Array = cand_banished[s]
+		if lo == null:
+			if bs != 0 or not barr.is_empty():
+				return false
+		else:
+			for code in barr:
+				if code <= OfferManager.FUSED_BASE:
+					var ri := OfferManager.FUSED_BASE - code
+					if ri < 0 or ri >= _recipes.size():
+						return false
+					if lo.holds(_recipes[ri].fused.id) < 0:
+						return false
+
+	var any_open := false
+	var any_in_round := false
+	for s in SessionRules.MAX_PLAYERS:
+		var entry: Dictionary = cand_rows[s]
+		var open: Dictionary = entry["open"]
+		var q: Array = entry["queue"]
+		if cand_slot_state[s] != SlotState.LIVE:
+			if not open.is_empty() or not q.is_empty():
+				return false
+			continue
+		if not q.is_empty() and open.is_empty():
+			return false
+		var slot_in_round := 0
+		var lo: Loadout = cand_loadouts[s]
+		if not open.is_empty():
+			any_open = true
+			if bool(open["in_round"]):
+				slot_in_round += 1
+				any_in_round = true
+			var seq: int = open["seq"]
+			if seq < 1 or seq != cand_seq[s]:
+				return false
+			var dl: int = open["deadline"]
+			if timeout > 0:
+				if dl < incoming_tick or dl > incoming_tick + timeout:
+					return false
+			else:
+				if dl != -1:
+					return false
+			var kind: int = open["kind"]
+			var contents: PackedInt32Array = open["contents"]
+			var rarities: PackedInt32Array = open["rarities"]
+			var paid: int = open["paid_rerolls"]
+			if kind == OfferKind.ROUTE:
+				if bool(open["in_round"]) or contents.size() != 3 \
+						or not rarities.is_empty() or paid != 0:
+					return false
+			elif kind == OfferKind.FUSION:
+				if lo == null or contents.size() < 2 or (contents.size() % 2) != 0 \
+						or not rarities.is_empty() or paid != 0:
+					return false
+				var k := 0
+				while k < contents.size():
+					var ex_i := contents[k]
+					var ri := contents[k + 1]
+					if ex_i < 0 or ex_i >= Loadout.MAX_EXPLOITS or ri < 0 or ri >= _recipes.size():
+						return false
+					if not lo.can_fuse(ex_i, _recipes[ri].fused):
+						return false
+					k += 2
+			else:
+				if lo == null or contents.size() != 3 or rarities.size() != 3:
+					return false
+				var elig := _eligible_pool_for(lo, _unlocked[s], cand_banished[s], kind)
+				var elig_codes := {}
+				for e in elig:
+					elig_codes[_encode_card(e[0])] = true
+				var seen_codes := {}
+				for k in 3:
+					var code := contents[k]
+					var rar := rarities[k]
+					if rar < OfferManager.Rarity.STANDARD or rar > OfferManager.Rarity.EPIC:
+						return false
+					if code == OfferManager.SALVAGE_CODE:
+						if rar != OfferManager.Rarity.STANDARD:
+							return false
+						continue
+					if not elig_codes.has(code) or seen_codes.has(code):
+						return false
+					seen_codes[code] = true
+		for qrow in q:
+			var qr: Dictionary = qrow
+			if bool(qr["in_round"]):
+				slot_in_round += 1
+				any_in_round = true
+			if int(qr["seq"]) != 0 or int(qr["deadline"]) != -1 or int(qr["paid_rerolls"]) != 0:
+				return false
+			var qkind: int = qr["kind"]
+			var qcontents: PackedInt32Array = qr["contents"]
+			var qrarities: PackedInt32Array = qr["rarities"]
+			if qkind == OfferKind.ROUTE:
+				if bool(qr["in_round"]) or qcontents.size() != 3 or not qrarities.is_empty():
+					return false
+			elif qkind == OfferKind.FUSION:
+				if qcontents.size() < 2 or (qcontents.size() % 2) != 0 or not qrarities.is_empty():
+					return false
+				var k := 0
+				while k < qcontents.size():
+					var ex_i := qcontents[k]
+					var ri := qcontents[k + 1]
+					if ex_i < 0 or ex_i >= Loadout.MAX_EXPLOITS or ri < 0 or ri >= _recipes.size():
+						return false
+					k += 2
+			else:
+				if qcontents.size() != 3 or qrarities.size() != 3:
+					return false
+				var qseen := {}
+				for k in 3:
+					var code := qcontents[k]
+					var rar := qrarities[k]
+					if rar < OfferManager.Rarity.STANDARD or rar > OfferManager.Rarity.EPIC:
+						return false
+					if code == OfferManager.SALVAGE_CODE:
+						if rar != OfferManager.Rarity.STANDARD:
+							return false
+						continue
+					if not OfferManager.is_valid_card_code(code, _modules.size(), _recipes.size()):
+						return false
+					if qseen.has(code):
+						return false
+					qseen[code] = true
+		if slot_in_round > 1:
+			return false
+	if cand_round_open != any_in_round:
+		return false
+	if cand_round_open and cand_pending_levels < 1:
+		return false
+	if cand_paused != any_open:
+		return false
+	return true
 
 # --------------------------------------------------------- subnet bosses ---
 func _is_boss_type(ti: int) -> bool:

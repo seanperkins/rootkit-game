@@ -166,7 +166,7 @@ func drive(g: Node2D, t: int, lead: int = 0) -> void:
 		# option, or a level-up round would wait on them forever and the
 		# gate would time a world that never steps.
 		var c := Vector3i(-1, -1, -1)
-		var open: Dictionary = g._offer_open[s]
+		var open: Dictionary = g.offers.open[s]
 		if not open.is_empty():
 			c = Vector3i(0, -1 if int(open["kind"]) == g.OfferKind.ROUTE else 0, int(open["seq"]))
 		# A slowly rotating unit vector, one turn per 600 ticks, so the

@@ -93,7 +93,7 @@ func _initialize() -> void:
 	verify("device choice commits through lockstep", r.route_votes[0] == 0 and r.route_pending)
 	await snap("waiting")
 	verify("submitted ballot remains visible and disabled", ui._cards.size() == 3 and ui._nav[0][0].disabled)
-	for s in range(1, 4): r._apply_choice(s, 0, -1, r._offer_open[s]["seq"])
+	for s in range(1, 4): r._apply_choice(s, 0, -1, r.offers.open[s]["seq"])
 	for i in 38: r._step_transfer()
 	await snap("charge")
 	for i in 16: r._step_transfer()

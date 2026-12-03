@@ -71,7 +71,7 @@ func a_dropped_slot_parks_at_the_hosts_first_missing_tick() -> void:
 		r.kills[2] = 7
 		r.pending_levels = 1          # a round opens: every LIVE slot holds an offer
 	pump.run(1, fn)
-	_check_true("slot two holds an offer before it drops", not (host._offer_open[2] as Dictionary).is_empty())
+	_check_true("slot two holds an offer before it drops", not (host.offers.open[2] as Dictionary).is_empty())
 	var health_before: float = host.player_health[2]
 	# The controller drops: its records stop from W on, and the host learns it
 	# is gone.
@@ -85,7 +85,7 @@ func a_dropped_slot_parks_at_the_hosts_first_missing_tick() -> void:
 	_check("the slot is ABSENT on both", [host.slot_state[2], client.slot_state[2]],
 		[host.SlotState.ABSENT, client.SlotState.ABSENT])
 	_check("its health is remembered", host._parked_health[2], health_before)
-	_check("its open offer resolved", (host._offer_open[2] as Dictionary).is_empty(), true)
+	_check("its open offer resolved", (host.offers.open[2] as Dictionary).is_empty(), true)
 	_check("its progress banked once", int(host._banked[2][&"kills"]), 7)
 	_check_true("the run went on past the park", host.lockstep.executed > w + 10)
 	_check("the run is still alive", host.alive, true)

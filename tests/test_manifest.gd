@@ -22,6 +22,7 @@ const FILES := {
 	"population": "res://scripts/combat/population.gd",
 	"terrain": "res://scripts/run/terrain.gd",
 	"blocks": "res://scripts/run/blocks.gd",
+	"offer_manager": "res://scripts/run/offer_manager.gd",
 	"director": "res://scripts/run/spawn_director.gd",
 	"flow_field": "res://scripts/core/flow_field.gd",
 	"grid": "res://scripts/core/grid.gd",
@@ -32,7 +33,8 @@ const FILES := {
 const CASES := ["every_var_is_classified_once", "flags_have_real_consumers",
 	"a_busy_run_round_trips", "fighting_restore_clears_collapse",
 	"arrival_state_is_snapshot_only", "the_worst_case_fits",
-	"presentation_flash_is_not_hashed", "presentation_aging_never_changes_the_hash"]
+	"presentation_flash_is_not_hashed", "presentation_aging_never_changes_the_hash",
+	"card_rng_and_queued_stale_fusion_round_trip"]
 
 func _initialize() -> void:
 	print("ROOTKIT — state manifest\n")
@@ -45,6 +47,7 @@ func _initialize() -> void:
 	await the_worst_case_fits()
 	await presentation_flash_is_not_hashed()
 	await presentation_aging_never_changes_the_hash()
+	await card_rng_and_queued_stale_fusion_round_trip()
 	print("")
 	for c in CASES:
 		if not finished.has(c):
@@ -206,8 +209,8 @@ func a_busy_run_round_trips() -> void:
 	_check("the gate blockers were rebuilt from gate state",
 		b.terrain._blocks, a.terrain._blocks)
 	_check("the open offer came through",
-		int(b._offer_open[0]["seq"]), int(a._offer_open[0]["seq"]))
-	_check("and the queued one", (b._offer_queue[0] as Array).size(), 1)
+		int(b.offers.open[0]["seq"]), int(a.offers.open[0]["seq"]))
+	_check("and the queued one", (b.offers.queue[0] as Array).size(), 1)
 	_check("the build recompiled to the same exploits",
 		b._slot_exploits(0), a._slot_exploits(0))
 	_check("the held block is held", b.blocks.progress, a.blocks.progress)
@@ -335,3 +338,56 @@ func presentation_aging_never_changes_the_hash() -> void:
 		r._age_fx(0.25)
 	_check("aging presentation effects does not change the hash", r._state_hash(), h0)
 	await _done(r, "presentation_aging_never_changes_the_hash")
+
+## rng_card0..3 restore deterministically and a host-to-peer snapshot carrying a
+## queued stale FUSION pair matches hashes after _promote_next() repairs it.
+func card_rng_and_queued_stale_fusion_round_trip() -> void:
+	var a: Node2D = await _run()
+	var b: Node2D = await _run()
+	var mods := ModuleTable.by_id()
+	var ex := Exploit.new()
+	ex.place(mods[&"packet"]); ex.place(mods[&"on_kill"]); ex.place(mods[&"bitmask"])
+	for em in ex.equipped():
+		em.rank = Exploit.FUSION_MIN_RANK
+	var keep := Exploit.new()
+	keep.place(mods[&"broadcast"]); keep.place(mods[&"interval"])
+	a.loadouts[0].exploits = [ex, keep]
+	a._recompile()
+	# Same-tick Block fusion + Level-up round: open is non-round FUSION, queue
+	# holds an in_round FUSION referencing the same row.
+	a._block_payout(0)
+	a.pending_levels = 1
+	a._settle_offers()
+	_check("host holds open Block fusion", int(a.offers.open[0]["kind"]), a.OfferKind.FUSION)
+	_check("host queued level-round fusion behind it", (a.offers.queue[0] as Array).size(), 1)
+	_check("queued row is FUSION with in_round=true",
+		int(a.offers.queue[0][0]["kind"]) == a.OfferKind.FUSION \
+			and bool(a.offers.queue[0][0]["in_round"]), true)
+	var bytes: PackedByteArray = a.serialize_state(a.tick)
+	_check_true("peer restores snapshot with queued fusion", b.restore_state(bytes, a.tick))
+	_check("hashes match right after restore", b._state_hash(), a._state_hash())
+	# Both fuse the open Block offer; _promote_next repairs the now-stale queued
+	# FUSION into a fresh LEVEL draw using _card_rng[0].
+	var seq_a: int = int(a.offers.open[0]["seq"])
+	var seq_b: int = int(b.offers.open[0]["seq"])
+	a._apply_choice(0, 0, -1, seq_a)
+	b._apply_choice(0, 0, -1, seq_b)
+	_check("stale queued fusion repaired to LEVEL on host",
+		int(a.offers.open[0]["kind"]), a.OfferKind.LEVEL)
+	_check("repaired offer preserves in_round=true",
+		bool(a.offers.open[0]["in_round"]), true)
+	_check("repaired contents match across restored peer",
+		b.offers.open[0]["contents"], a.offers.open[0]["contents"])
+	_check("repaired rarities match across restored peer",
+		b.offers.open[0]["rarities"], a.offers.open[0]["rarities"])
+	_check("hashes still match after _promote_next repair", b._state_hash(), a._state_hash())
+	# Reroll on both to pin rng_card0 determinism post-restore.
+	a._apply_choice(0, OfferManager.CHOICE_REROLL, -1, int(a.offers.open[0]["seq"]))
+	b._apply_choice(0, OfferManager.CHOICE_REROLL, -1, int(b.offers.open[0]["seq"]))
+	_check("post-restore reroll contents match",
+		b.offers.open[0]["contents"], a.offers.open[0]["contents"])
+	_check("post-restore reroll rarities match",
+		b.offers.open[0]["rarities"], a.offers.open[0]["rarities"])
+	_check("post-restore reroll hashes match", b._state_hash(), a._state_hash())
+	a.free()
+	await _done(b, "card_rng_and_queued_stale_fusion_round_trip")

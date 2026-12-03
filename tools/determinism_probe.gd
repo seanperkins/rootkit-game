@@ -117,10 +117,10 @@ func _drive(t: int) -> void:
 	# lands in `inputs`, which is hashed.
 	run.input_override = DetMath.unit(a)
 	for s in range(1, SessionRules.MAX_PLAYERS):
-		var open: Dictionary = run._offer_open[s]
+		var open: Dictionary = run.offers.open[s]
 		var seq := int(open["seq"]) if not open.is_empty() else -1
 		run.lockstep.submit(s, run.lockstep.executed, Vector2.ZERO,
 			0 if seq >= 0 else -1, 0 if seq >= 0 else -1, seq)
-	var mine: Dictionary = run._offer_open[0]
+	var mine: Dictionary = run.offers.open[0]
 	if not mine.is_empty() and run._local_choice.x == -1:
 		run._local_choice = Vector3i(0, 0, int(mine["seq"]))

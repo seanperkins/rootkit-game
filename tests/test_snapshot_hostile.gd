@@ -9,7 +9,7 @@ var failures := 0
 var finished := {}
 
 const CASES := ["garbage_is_refused_untouched", "shapes_are_checked_before_writes",
-	"movement_is_bounded_not_clamped"]
+	"movement_is_bounded_not_clamped", "offer_and_xp_invariants_are_validated"]
 
 func _initialize() -> void:
 	print("ROOTKIT — hostile snapshots\n")
@@ -17,6 +17,7 @@ func _initialize() -> void:
 	await garbage_is_refused_untouched()
 	await shapes_are_checked_before_writes()
 	await movement_is_bounded_not_clamped()
+	await offer_and_xp_invariants_are_validated()
 	print("")
 	for c in CASES:
 		if not finished.has(c):
@@ -121,7 +122,7 @@ func shapes_are_checked_before_writes() -> void:
 		_mutated(r, "run", "player_health", too_many_players))
 	_refused(r, "an out-of-range arena", _mutated(r, "terrain", "current", 99))
 	_refused(r, "an offer table of the wrong shape",
-		_mutated(r, "run", "@offers", [1, 2, 3]))
+		_mutated(r, "offers", "@offers", [1, 2, 3]))
 	_refused(r, "a string where a number belongs", _mutated(r, "run", "level", "nine"))
 	# And the unmodified snapshot is still accepted, so the refusals above are
 	# the checks and not a broken codec.
@@ -145,3 +146,163 @@ func movement_is_bounded_not_clamped() -> void:
 	_check("a finite 1e30 zeroes the move", r._sanitise_move(Vector2(1e30, 0.0)),
 		Vector2.ZERO)
 	await _done(r, "movement_is_bounded_not_clamped")
+
+func _run_timed(timeout: int) -> Node2D:
+	var rows := [{"slot": 0, "name": "p0", "counters": SaveGame.session_counters()}]
+	var desc := NetworkSession.validate_descriptor({
+		"protocol": SessionRules.PROTOCOL, "session_id": 1, "seed": 20260830,
+		"delay": 0, "choice_timeout": timeout, "roster": rows})
+	var r: Node2D = load("res://scenes/run.tscn").instantiate()
+	r.configure_session(NetworkSession.create(desc, 0, NetworkSession.Role.HOST))
+	root.add_child(r)
+	await process_frame
+	r.set_physics_process(false)
+	r.input_override = Vector2.ZERO
+	return r
+
+func _mutated_multi(r: Node2D, edits: Array) -> PackedByteArray:
+	var d = bytes_to_var(r.serialize_state(r.tick))
+	for pair in edits:
+		d["fields"][_field_index(r, pair[0], pair[1])] = pair[2]
+	return var_to_bytes(d)
+
+func offer_and_xp_invariants_are_validated() -> void:
+	# 1. Timed session: open offer with deadline == -1 must be rejected.
+	var rt: Node2D = await _run_timed(120)
+	rt._offer_cards(0)
+	var rows_timed = bytes_to_var(rt.serialize_state(rt.tick))
+	var offers_idx := _field_index(rt, "offers", "@offers")
+	rows_timed["fields"][offers_idx][0]["open"]["deadline"] = -1
+	_refused(rt, "open timed offer with deadline == -1", var_to_bytes(rows_timed))
+	rt.free()
+	await process_frame
+
+	# 2. Solo run with open card offer + queued card offer.
+	var r: Node2D = await _run()
+	r.salvage = 50
+	r._offer_cards(0)
+	r._offer_cards(0, r.CardMode.RANK_ONLY)
+	var base_raw = bytes_to_var(r.serialize_state(r.tick))
+	var idx_offers := _field_index(r, "offers", "@offers")
+	var idx_seq := _field_index(r, "offers", "seq")
+	var idx_rerolls := _field_index(r, "offers", "rerolls_left")
+	var idx_banishes := _field_index(r, "offers", "banishes_left")
+	var idx_banished := _field_index(r, "offers", "banished")
+	var idx_round := _field_index(r, "offers", "round_open")
+	var idx_pending := _field_index(r, "run", "pending_levels")
+	var idx_paused := _field_index(r, "run", "paused")
+	var idx_banked := _field_index(r, "run", "@banked")
+
+	# Out-of-range _xp_rem (-1 and 20).
+	_refused(r, "negative _xp_rem", _mutated(r, "run", "_xp_rem", -1))
+	_refused(r, "_xp_rem >= XP_SCALE", _mutated(r, "run", "_xp_rem", r.XP_SCALE))
+
+	# Out-of-range counters: seq, rerolls_left, banishes_left, paid_rerolls, _banked.salvage > salvage.
+	var bad_seq: PackedInt32Array = base_raw["fields"][idx_seq].duplicate()
+	bad_seq[0] = OfferManager.SEQ_MAX
+	_refused(r, "seq >= SEQ_MAX", _mutated(r, "offers", "seq", bad_seq))
+	var stale_seq: PackedInt32Array = base_raw["fields"][idx_seq].duplicate()
+	stale_seq[0] = int(base_raw["fields"][idx_offers][0]["open"]["seq"]) + 2
+	_refused(r, "open seq behind candidate_seq", _mutated(r, "offers", "seq", stale_seq))
+	var bad_rr: PackedInt32Array = base_raw["fields"][idx_rerolls].duplicate()
+	bad_rr[0] = 8
+	_refused(r, "rerolls_left > 7", _mutated(r, "offers", "rerolls_left", bad_rr))
+	var bad_bn: PackedInt32Array = base_raw["fields"][idx_banishes].duplicate()
+	bad_bn[0] = 8
+	_refused(r, "banishes_left > 7", _mutated(r, "offers", "banishes_left", bad_bn))
+	var d_paid = bytes_to_var(r.serialize_state(r.tick))
+	d_paid["fields"][idx_offers][0]["open"]["paid_rerolls"] = OfferManager.PAID_REROLL_MAX + 1
+	_refused(r, "paid_rerolls > PAID_REROLL_MAX", var_to_bytes(d_paid))
+	var d_bank = bytes_to_var(r.serialize_state(r.tick))
+	d_bank["fields"][idx_banked][0][0] = r.salvage + 1
+	_refused(r, "_banked.salvage > salvage", var_to_bytes(d_bank))
+
+	# Open card offer with locked module.
+	var locked_code := int(r._module_index[ModuleTable.LOCKED[0]])
+	var d_locked = bytes_to_var(r.serialize_state(r.tick))
+	d_locked["fields"][idx_offers][0]["open"]["contents"][0] = locked_code
+	_refused(r, "open card offer with locked module", var_to_bytes(d_locked))
+
+	# Open card offer with unheld fused module code.
+	var d_unheld = bytes_to_var(r.serialize_state(r.tick))
+	d_unheld["fields"][idx_offers][0]["open"]["contents"][0] = OfferManager.FUSED_BASE
+	_refused(r, "open card offer with unheld fused code", var_to_bytes(d_unheld))
+
+	# Open card offer containing a banished module code.
+	var d_ban_open = bytes_to_var(r.serialize_state(r.tick))
+	var shown0: int = d_ban_open["fields"][idx_offers][0]["open"]["contents"][0]
+	d_ban_open["fields"][idx_banished][0] = PackedInt32Array([shown0])
+	_refused(r, "open card offer containing banished code", var_to_bytes(d_ban_open))
+
+	# Open card offer with duplicate non-salvage codes.
+	var d_dup = bytes_to_var(r.serialize_state(r.tick))
+	d_dup["fields"][idx_offers][0]["open"]["contents"][1] = shown0
+	_refused(r, "open card offer with duplicate non-salvage codes", var_to_bytes(d_dup))
+
+	# Open card offer with SALVAGE_CODE having non-STANDARD rarity.
+	var d_srar = bytes_to_var(r.serialize_state(r.tick))
+	d_srar["fields"][idx_offers][0]["open"]["contents"][2] = OfferManager.SALVAGE_CODE
+	d_srar["fields"][idx_offers][0]["open"]["rarities"][2] = OfferManager.Rarity.RARE
+	_refused(r, "open SALVAGE_CODE with RARE rarity", var_to_bytes(d_srar))
+
+	# Queued card offer with duplicate non-salvage codes.
+	var d_qdup = bytes_to_var(r.serialize_state(r.tick))
+	var q0: int = d_qdup["fields"][idx_offers][0]["queue"][0]["contents"][0]
+	d_qdup["fields"][idx_offers][0]["queue"][0]["contents"][1] = q0
+	_refused(r, "queued card offer with duplicate non-salvage codes", var_to_bytes(d_qdup))
+
+	# Queued card offer with SALVAGE_CODE having non-STANDARD rarity.
+	var d_qsrar = bytes_to_var(r.serialize_state(r.tick))
+	d_qsrar["fields"][idx_offers][0]["queue"][0]["contents"][2] = OfferManager.SALVAGE_CODE
+	d_qsrar["fields"][idx_offers][0]["queue"][0]["rarities"][2] = OfferManager.Rarity.EPIC
+	_refused(r, "queued SALVAGE_CODE with EPIC rarity", var_to_bytes(d_qsrar))
+
+	# Non-empty queue with empty open offer.
+	var d_orphan_q = bytes_to_var(r.serialize_state(r.tick))
+	d_orphan_q["fields"][idx_offers][0]["open"] = {}
+	d_orphan_q["fields"][idx_paused] = false
+	_refused(r, "non-empty queue with empty open offer", var_to_bytes(d_orphan_q))
+
+	# Inconsistent round_open / in_round / pending_levels / paused.
+	var d_round_no_row = bytes_to_var(r.serialize_state(r.tick))
+	d_round_no_row["fields"][idx_round] = true
+	d_round_no_row["fields"][idx_pending] = 1
+	_refused(r, "round_open true with no in_round rows", var_to_bytes(d_round_no_row))
+
+	var d_round_no_lvl = bytes_to_var(r.serialize_state(r.tick))
+	d_round_no_lvl["fields"][idx_offers][0]["open"]["in_round"] = true
+	d_round_no_lvl["fields"][idx_round] = true
+	d_round_no_lvl["fields"][idx_pending] = 0
+	_refused(r, "round_open true with pending_levels == 0", var_to_bytes(d_round_no_lvl))
+
+	var d_two_in_round = bytes_to_var(r.serialize_state(r.tick))
+	d_two_in_round["fields"][idx_offers][0]["open"]["in_round"] = true
+	d_two_in_round["fields"][idx_offers][0]["queue"][0]["in_round"] = true
+	d_two_in_round["fields"][idx_round] = true
+	d_two_in_round["fields"][idx_pending] = 2
+	_refused(r, "two in_round rows on same slot", var_to_bytes(d_two_in_round))
+
+	var d_unpaused = bytes_to_var(r.serialize_state(r.tick))
+	d_unpaused["fields"][idx_paused] = false
+	_refused(r, "paused == false while offer open", var_to_bytes(d_unpaused))
+
+	# Open FUSION offer with mismatched/un-fusable pair.
+	var d_bad_fuse = bytes_to_var(r.serialize_state(r.tick))
+	d_bad_fuse["fields"][idx_offers][0]["open"]["kind"] = r.OfferKind.FUSION
+	d_bad_fuse["fields"][idx_offers][0]["open"]["contents"] = PackedInt32Array([0, 0])
+	d_bad_fuse["fields"][idx_offers][0]["open"]["rarities"] = PackedInt32Array()
+	_refused(r, "mismatched open FUSION pair", var_to_bytes(d_bad_fuse))
+
+	# Unheld fused code in banished[0] and non-empty banished[1] on null slot.
+	var d_ban_fused = bytes_to_var(r.serialize_state(r.tick))
+	d_ban_fused["fields"][idx_banished][0] = PackedInt32Array([OfferManager.FUSED_BASE])
+	_refused(r, "unheld fused code in banished[0]", var_to_bytes(d_ban_fused))
+
+	var d_ban_null = bytes_to_var(r.serialize_state(r.tick))
+	d_ban_null["fields"][idx_banished][1] = PackedInt32Array([0])
+	_refused(r, "non-empty banished on unused slot", var_to_bytes(d_ban_null))
+
+	# Clean snapshot still restores.
+	_check("valid offer snapshot restores cleanly",
+		r.restore_state(r.serialize_state(r.tick), r.tick), true)
+	await _done(r, "offer_and_xp_invariants_are_validated")

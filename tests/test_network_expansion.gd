@@ -25,7 +25,7 @@ func make_run(players: int = 2) -> Node2D:
 	return r
 
 func vote(r: Node2D, slot: int, pick: int) -> void:
-	r._apply_choice(slot, pick, -1, int(r._offer_open[slot]["seq"]))
+	r._apply_choice(slot, pick, -1, int(r.offers.open[slot]["seq"]))
 	for i in 90:
 		if r.transfer_ticks > 0: r._step_transfer()
 
@@ -35,7 +35,7 @@ func start_vote(r: Node2D) -> void:
 	r._open_route_vote()
 	# Fixed packages isolate vote mechanics from candidate sampling.
 	r.route_candidates = PackedInt32Array([0, 1, 2])
-	for slot in r._live_slots(): r._offer_open[slot]["contents"] = r.route_candidates.duplicate()
+	for slot in r._live_slots(): r.offers.open[slot]["contents"] = r.route_candidates.duplicate()
 
 func _initialize() -> void:
 	SaveGame.use_test_paths()
@@ -76,7 +76,7 @@ func _initialize() -> void:
 	r.player_pos.fill(Vector2.ZERO)
 	r.ops_progress = 11.99
 	r._step_network_ops(DT)
-	check("vault grants each LIVE player a rank offer", r.ops_state == 2 and r.salvage == 75 and r._offer_open[0]["kind"] == r.OfferKind.RANK_ONLY and not r._offer_open[1].is_empty())
+	check("vault grants each LIVE player a rank offer", r.ops_state == 2 and r.salvage == 75 and r.offers.open[0]["kind"] == r.OfferKind.RANK_ONLY and not r.offers.open[1].is_empty())
 	for i in 60:
 		r._step_network_ops(DT)
 	check("completion cannot pay twice", r.salvage == 75)
@@ -123,7 +123,7 @@ func _initialize() -> void:
 	start_vote(copy)
 	r.choose_route(2)
 	check("UI route choice is staged without simulation mutation", r.route_votes[0] == -1 and r._local_choice.x == 2)
-	var seq: int = r._offer_open[0]["seq"]
+	var seq: int = r.offers.open[0]["seq"]
 	r._apply_choice(0, 3, -1, seq)
 	r._apply_choice(0, 2, -1, seq - 1)
 	r._apply_choice(0, 2, 0, seq)
@@ -169,14 +169,14 @@ func _initialize() -> void:
 	start_vote(r)
 	r._park(1)
 	r._return(1, r.tick)
-	check("returning voter keeps the resolved ballot", r._offer_open[1].is_empty() and r.route_votes[1] == 0)
+	check("returning voter keeps the resolved ballot", r.offers.open[1].is_empty() and r.route_votes[1] == 0)
 	vote(r, 0, 0)
 	check("returned voter cannot hold the vote", r.subnet == 2)
 	r.free()
 	r = make_run(2)
 	start_vote(r)
 	for slot in 2:
-		r._offer_open[slot]["deadline"] = r.tick
+		r.offers.open[slot]["deadline"] = r.tick
 	r._resolve_deadlines()
 	for i in 90: r._step_transfer()
 	check("deadline auto-votes keep campaign moving", r.subnet == 2 and r.route_active == 0)
