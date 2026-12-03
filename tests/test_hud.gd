@@ -71,7 +71,7 @@ func the_blocks_exist_and_populate() -> void:
 	var r := await _fresh_run()
 	var ui := _ui(r)
 	ui._refresh()
-	for n in ["Status", "Centre", "Tally", "Build", "Version", "Fps"]:
+	for n in ["Status", "Skill", "Centre", "Tally", "Build", "Version", "Fps"]:
 		var node = ui._hud.get_node_or_null(n)
 		_check("the %s block exists" % n, node != null, true)
 		if node != null:
@@ -80,6 +80,8 @@ func the_blocks_exist_and_populate() -> void:
 	var status: String = ui._hud.get_node("Status").text
 	_check("status carries integrity", status.contains("integrity"), true)
 	_check("status carries the level", status.contains("lvl"), true)
+	var skill: String = ui._hud.get_node("Skill").text
+	_check("skill readout starts ready", skill.contains("READY"), true)
 	_check("integrity has a large dedicated readout",
 		String(ui._hud.get_node("HealthValue").text).contains("/"), true)
 	_check("health and XP gauges have a backing canvas", ui._chrome != null, true)

@@ -307,6 +307,7 @@ var _rec_aims: PackedVector2Array
 var _rec_cards: PackedInt32Array
 var _rec_targets: PackedInt32Array
 var _rec_offers: PackedInt32Array
+var _rec_flags: PackedByteArray
 
 # ---------------------------------------------------------------- offers ---
 #
@@ -690,6 +691,10 @@ var input_override = null
 ## The aim the poll uses instead of the device, for headless drivers: null
 ## reads the device, a Vector2 (zero allowed) is the aim.
 var aim_override = null
+## Headless skill trigger seam beside input_override / aim_override.
+var skill_override: bool = false
+## Latched from Input skill press in _poll_local_input; cleared on submit.
+var _skill_pressed_local: bool = false
 ## Mouse aim: the cursor's position in the iso plane (canvas space, the same
 ## space to_iso produces) as of its last motion event, and how long it keeps
 ## aiming after that. A countdown decremented in _process, not a clock read:
@@ -718,6 +723,14 @@ var inputs: PackedVector2Array
 ## "face the way you move". Simulation state like `inputs`; sanitised and
 ## normalised at application so no record can set a facing that is not unit.
 var aims: PackedVector2Array
+## Per-slot Program id derived from the immutable session descriptor roster.
+var _program: PackedStringArray
+## Per-slot active skill simulation state (all SH: hashed and snapshotted).
+var _skill_cd: PackedFloat32Array
+var _skill_active: PackedFloat32Array
+var _skill_dir: PackedVector2Array
+var _virus_aura_acc: PackedFloat32Array
+var _flags: PackedByteArray
 var _rng := RandomNumberGenerator.new()
 ## One card/offer stream per POSSIBLE player slot, seeded independently from the
 ## descriptor. A player's card shuffles and block-payout rolls draw from their
@@ -994,6 +1007,11 @@ func _park(slot: int) -> void:
 	slot_state[slot] = SlotState.ABSENT
 	player_vel[slot] = Vector2.ZERO
 	inputs[slot] = Vector2.ZERO
+	_skill_cd[slot] = 0.0
+	_skill_active[slot] = 0.0
+	_skill_dir[slot] = Vector2.RIGHT
+	_virus_aura_acc[slot] = 0.0
+	_flags[slot] = 0
 	_session.absent_ticks[slot] = lockstep.executed
 	_resolve_offer_on_slot_exit(slot)
 	_bank_slot(slot, false)
@@ -1016,6 +1034,11 @@ func _return(slot: int, t: int) -> void:
 	# A return faces right, whether it comes back LIVE or DEAD, so a slot
 	# revived later never carries the facing it parked with.
 	player_facing[slot] = Vector2.RIGHT
+	_skill_cd[slot] = 0.0
+	_skill_active[slot] = 0.0
+	_skill_dir[slot] = Vector2.RIGHT
+	_virus_aura_acc[slot] = 0.0
+	_flags[slot] = 0
 	var h := _parked_health[slot]
 	_parked_health[slot] = -1.0
 	var destination := Vector2.INF
@@ -1725,6 +1748,12 @@ func _allocate_slots() -> void:
 	_zone_slow_player = PackedByteArray(); _zone_slow_player.resize(n)
 	inputs = PackedVector2Array(); inputs.resize(n)
 	aims = PackedVector2Array(); aims.resize(n)
+	_program = PackedStringArray(); _program.resize(n); _program.fill("operator")
+	_skill_cd = PackedFloat32Array(); _skill_cd.resize(n)
+	_skill_active = PackedFloat32Array(); _skill_active.resize(n)
+	_skill_dir = PackedVector2Array(); _skill_dir.resize(n); _skill_dir.fill(Vector2.RIGHT)
+	_virus_aura_acc = PackedFloat32Array(); _virus_aura_acc.resize(n)
+	_flags = PackedByteArray(); _flags.resize(n)
 	_banked = []; _banked.resize(n)
 	_sheet = []; _sheet.resize(n)
 	_unlocked = []; _unlocked.resize(n)
@@ -1741,6 +1770,7 @@ func _allocate_slots() -> void:
 	_rec_cards = PackedInt32Array(); _rec_cards.resize(n)
 	_rec_targets = PackedInt32Array(); _rec_targets.resize(n)
 	_rec_offers = PackedInt32Array(); _rec_offers.resize(n)
+	_rec_flags = PackedByteArray(); _rec_flags.resize(n)
 
 ## Bring every roster slot to LIVE with its starting build, sheet and unlock set
 ## derived from the counters the descriptor carries — the SAME derivation on
@@ -1757,6 +1787,7 @@ func _derive_roster() -> void:
 		player_render_pos[s] = player_pos[s]
 		var lo := Loadout.new()
 		var program := ProgramTable.clean(row.get("program", "operator"))
+		_program[s] = program
 		lo.start(table[ProgramTable.VECTORS[ProgramTable.index(program)]])
 		if program == "virus":
 			lo.exploits[0].place(table[&"corrupt"])
@@ -1771,6 +1802,8 @@ func _derive_roster() -> void:
 		_unlocked[s] = SaveGame.unlocked_modules_from(counters)
 		var buffs: Dictionary = counters.get("buffs", {})
 		offers.init_slot_charges(s, int(buffs.get("draft_control", 0)))
+		if program == "operator":
+			offers.rerolls_left[s] += 1
 	alive = _any_live()
 
 func _any_live() -> bool:
@@ -2027,7 +2060,7 @@ func _physics_process(_dt: float) -> void:
 	_stalled_ticks = 0
 	_netlog.stepped(lockstep.executed)
 	tick = lockstep.executed
-	lockstep.take(tick, _rec_moves, _rec_cards, _rec_targets, _rec_offers, _rec_aims)
+	lockstep.take(tick, _rec_moves, _rec_cards, _rec_targets, _rec_offers, _rec_aims, _rec_flags)
 	_apply_records()
 	_resolve_deadlines()
 	_settle_offers()
@@ -2285,6 +2318,15 @@ func _poll_local_input() -> void:
 			# That is the right way round for a game where every dodge is
 			# judged on screen.
 			move = from_iso(screen.normalized())
+	var flags := 0
+	var can_skill := slot_state[local_slot] == SlotState.LIVE \
+		and not paused and not user_paused and alive and not won
+	if can_skill and (skill_override or Input.is_action_just_pressed("skill") or Input.is_action_pressed("skill")):
+		_skill_pressed_local = true
+	if not can_skill:
+		_skill_pressed_local = false
+	elif _skill_pressed_local:
+		flags |= Lockstep.FLAG_SKILL
 	# A session pause is a local overlay: the record it sends is neutral. So is
 	# the record of a DEAD slot, and of a world held in an unconfirmed terminal
 	# state — the controller stays PRESENT and keeps the host's ring fed, but a
@@ -2293,6 +2335,8 @@ func _poll_local_input() -> void:
 			and (user_paused or slot_state[local_slot] != SlotState.LIVE or not alive or won):
 		move = Vector2.ZERO
 		aim = Vector2.ZERO
+		flags = 0
+		_skill_pressed_local = false
 		_local_choice = Vector3i(-1, -1, -1)
 	# Only mirror sampled intent directly in zero-delay solo (used by direct
 	# unit tests calling _poll_local_input in isolation). In co-op, inputs/aims
@@ -2302,18 +2346,20 @@ func _poll_local_input() -> void:
 	if lockstep.delay == 0 and _session.role == NetworkSession.Role.SOLO:
 		inputs[local_slot] = move
 		aims[local_slot] = _sanitise_aim(aim)
+		_flags[local_slot] = flags & Lockstep.FLAG_SKILL
 	# Submit the FULL record — movement plus any staged choice — for the tick
 	# this peer is running ahead. The staged choice is consumed only when the
 	# submit lands; a duplicate for a tick already recorded leaves it for the
 	# next tick rather than losing it.
 	var c := _local_choice
 	var t := lockstep.executed + lockstep.delay
-	if lockstep.submit(local_slot, t, move, c.x, c.y, c.z, aim):
+	if lockstep.submit(local_slot, t, move, c.x, c.y, c.z, aim, flags):
 		_local_choice = Vector3i(-1, -1, -1)
+		_skill_pressed_local = false
 		# The same immutable record goes on the wire — to the host, or into
 		# the host's own relay staging — exactly once, the tick it was made.
 		if _transport != null:
-			_transport.send_input(t, move, c.x, c.y, c.z, aim)
+			_transport.send_input(t, move, c.x, c.y, c.z, aim, flags)
 
 ## Keep the ring's roster masks in step with slot_state, so a slot marked DEAD
 ## or ABSENT by the simulation stops being waited on the same tick.
@@ -2337,9 +2383,11 @@ func _apply_records() -> void:
 		if slot_state[s] != SlotState.LIVE:
 			inputs[s] = Vector2.ZERO
 			aims[s] = Vector2.ZERO
+			_flags[s] = 0
 			continue
 		inputs[s] = _sanitise_move(_rec_moves[s])
 		aims[s] = _sanitise_aim(_rec_aims[s])
+		_flags[s] = _rec_flags[s] & Lockstep.FLAG_SKILL
 		if _rec_cards[s] != -1:
 			_apply_choice(s, _rec_cards[s], _rec_targets[s], _rec_offers[s])
 
@@ -2569,14 +2617,27 @@ func _step2_integrate(dt: float) -> void:
 	for s in SessionRules.MAX_PLAYERS:
 		if slot_state[s] != SlotState.LIVE:
 			continue
+		if _skill_cd[s] > 0.0:
+			_skill_cd[s] = maxf(0.0, _skill_cd[s] - dt)
+		if _skill_active[s] > 0.0:
+			_skill_active[s] = maxf(0.0, _skill_active[s] - dt)
 		var world_dir: Vector2 = inputs[s]
 		if aims[s].length_squared() > 0.0:
 			player_facing[s] = aims[s]
 		elif world_dir.length_squared() > 0.0:
 			player_facing[s] = world_dir.normalized()
+		if (_flags[s] & Lockstep.FLAG_SKILL) != 0 and _skill_cd[s] <= 0.0:
+			_activate_skill(s)
 		var pos_before := player_pos[s]
 		var p := pos_before
-		if world_dir.length_squared() > 0.0:
+		if _program[s] == "ghost" and _skill_active[s] > 0.0:
+			var dash_dir := _skill_dir[s]
+			if dash_dir.length_squared() < 0.01:
+				dash_dir = Vector2.RIGHT
+			var proposed := pos_before + dash_dir * (_eff_clock_speed(s) * 3.2) * dt
+			proposed = _leash(s, proposed)
+			p = terrain.slide(pos_before, proposed - pos_before)
+		elif world_dir.length_squared() > 0.0:
 			# The LEASH, tested on the PROPOSED position before the terrain slide
 			# and clamped on the excess axis only, toward the rest of the party:
 			# a soft wall a little over three screens from the farthest teammate,
@@ -2594,6 +2655,22 @@ func _step2_integrate(dt: float) -> void:
 		player_vel[s] = (p - pos_before) / maxf(dt, 0.0001)
 		if player_iframe[s] > 0.0:
 			player_iframe[s] -= dt
+		if phase == Phase.FIGHTING and _program[s] == "virus":
+			_virus_aura_acc[s] += dt
+			if _virus_aura_acc[s] >= 0.5:
+				_virus_aura_acc[s] -= 0.5
+				var origin := player_pos[s]
+				var r2 := 110.0 * 110.0
+				var gid := _gid(s, 0)
+				var vn := grid.query_radius_into(origin, 110.0, _buf, Grid.M_ENEMY)
+				for k in mini(vn, _buf.size()):
+					var e := Grid.index_of(_buf[k])
+					if e < 0 or e >= enemies.count or enemies.state[e] != Population.ALIVE:
+						continue
+					if _arriving[e] > 0.0 or _submerged[e] != 0 or _boss_shielded(e):
+						continue
+					if enemies.pos[e].distance_squared_to(origin) <= r2:
+						queue.append(HitQueue.Kind.CORRUPTION, gid, e, enemies.generation[e], 1.25)
 	# The players have moved for this tick; pack the LIVE positions once for
 	# every per-entity scan that follows.
 	_refresh_live_cache()
@@ -2793,6 +2870,88 @@ func _refresh_live_cache() -> void:
 			_live_pos.append(player_pos[s])
 			_live_of.append(s)
 
+func _activate_skill(s: int) -> void:
+	var prog: String = _program[s]
+	_skill_cd[s] = ProgramTable.skill_cooldown(prog)
+	var at := player_pos[s]
+	var gid := _gid(s, 0)
+	match prog:
+		"operator":
+			_skill_active[s] = 2.5
+			_fx.append([FxKind.RIPPLE, at, Vector2.RIGHT, 110.0, FX_LIFE * 2.5, Color(0.35, 1.85, 2.2)])
+			feel.emit("skill_operator")
+		"ghost":
+			_skill_active[s] = 0.22
+			if inputs[s].length_squared() > 0.0:
+				_skill_dir[s] = inputs[s].normalized()
+			elif player_facing[s].length_squared() > 0.0:
+				_skill_dir[s] = player_facing[s].normalized()
+			else:
+				_skill_dir[s] = Vector2.RIGHT
+			player_iframe[s] = maxf(player_iframe[s], 0.28)
+			_fx.append([FxKind.DASH, at, _skill_dir[s], 72.0, FX_LIFE * 1.8, Color(0.55, 2.0, 1.85)])
+			feel.emit("skill_ghost")
+		"bulwark":
+			var dmg := 28.0 * float(subnet)
+			var r2 := 180.0 * 180.0
+			var n := grid.query_radius_into(at, 180.0, _buf, Grid.M_ENEMY)
+			for k in mini(n, _buf.size()):
+				var e := Grid.index_of(_buf[k])
+				if e < 0 or e >= enemies.count or enemies.state[e] != Population.ALIVE:
+					continue
+				if _arriving[e] > 0.0 or _submerged[e] != 0 or _boss_shielded(e):
+					continue
+				if enemies.pos[e].distance_squared_to(at) > r2:
+					continue
+				queue.append(HitQueue.Kind.DAMAGE, gid, e, enemies.generation[e], dmg)
+				var away := enemies.pos[e] - at
+				if away.length_squared() > 0.01:
+					apply_knockback(e, away.normalized() * 520.0)
+				else:
+					apply_knockback(e, player_facing[s] * 520.0)
+			player_shield[s] = minf(_eff_integrity(s), player_shield[s] + 24.0)
+			_fx.append([FxKind.PULSE, at, Vector2.RIGHT, 180.0, FX_LIFE * 2.2, Color(2.1, 1.65, 0.55)])
+			feel.emit("skill_bulwark")
+		"virus":
+			var corr := 18.0 * SpawnDirector.threshold_mult(subnet)
+			var r2 := 220.0 * 220.0
+			var n := grid.query_radius_into(at, 220.0, _buf, Grid.M_ENEMY)
+			for k in mini(n, _buf.size()):
+				var e := Grid.index_of(_buf[k])
+				if e < 0 or e >= enemies.count or enemies.state[e] != Population.ALIVE:
+					continue
+				if _arriving[e] > 0.0 or _submerged[e] != 0 or _boss_shielded(e):
+					continue
+				if enemies.pos[e].distance_squared_to(at) > r2:
+					continue
+				queue.append(HitQueue.Kind.CORRUPTION, gid, e, enemies.generation[e], corr)
+			for k in botnet.count:
+				if botnet.state[k] == Population.ALIVE:
+					_botnet_life[k] += 3.0
+			_fx.append([FxKind.RIPPLE, at, Vector2.RIGHT, 220.0, FX_LIFE * 2.4, Color(1.55, 0.55, 2.2)])
+			feel.emit("skill_virus")
+	emit_signal("stats_changed")
+
+func skill_cd_remaining(slot: int) -> float:
+	if slot < 0 or slot >= _skill_cd.size():
+		return 0.0
+	return _skill_cd[slot]
+
+func skill_cd_max(slot: int) -> float:
+	if slot < 0 or slot >= _program.size():
+		return ProgramTable.skill_cooldown("operator")
+	return ProgramTable.skill_cooldown(_program[slot])
+
+func skill_is_active(slot: int) -> bool:
+	if slot < 0 or slot >= _skill_active.size():
+		return false
+	return _skill_active[slot] > 0.0
+
+func skill_name(slot: int) -> String:
+	if slot < 0 or slot >= _program.size():
+		return ProgramTable.skill_name("operator")
+	return ProgramTable.skill_name(_program[slot])
+
 ## Hold a proposed position inside LEASH of every other LIVE slot, per axis.
 ## Only the axis that overshoots is clamped, and only by the excess, so a
 ## teammate walking away is stopped rather than yanked. Returns the proposal
@@ -2939,15 +3098,19 @@ func _step5_fire(dt: float) -> void:
 	# cooldowns and accumulators are FROZEN — a returning player resumes exactly
 	# where they left off, and a parked build cannot keep shooting.
 	for ei in _fire_cd.size():
-		if _fire_cd[ei] > 0.0 and _is_live(_owner_slot(ei)):
-			_fire_cd[ei] -= dt
+		var owner := _owner_slot(ei)
+		if _fire_cd[ei] > 0.0 and _is_live(owner):
+			var rate := 1.6 if _program[owner] == "operator" and _skill_active[owner] > 0.0 else 1.0
+			_fire_cd[ei] -= dt * rate
 	for ei in resolved.size():
 		var r: ResolvedExploit = resolved[ei]
-		if r == null or r.inert or not _is_live(_owner_slot(ei)):
+		var owner := _owner_slot(ei)
+		if r == null or r.inert or not _is_live(owner):
 			continue
 		if r.trigger_kind != Module.TriggerKind.INTERVAL:
 			continue
-		_fire_acc[ei] += dt
+		var rate := 1.6 if _program[owner] == "operator" and _skill_active[owner] > 0.0 else 1.0
+		_fire_acc[ei] += dt * rate
 		var fires := 0
 		# Bank the remainder rather than zeroing: zeroing quantises the period to
 		# tick multiples, so a cooldown of 0.051 fires at 0.0667 — a 24% DPS loss
@@ -3170,8 +3333,13 @@ func _hit(ei: int, r: ResolvedExploit, target: int,
 		return
 	if from == Vector2.INF:
 		from = player_pos[maxi(_owner_slot(ei), 0)]
-	queue.append(HitQueue.Kind.DAMAGE, ei, target, enemies.generation[target],
-		r.damage * _facing_scale(target, from))
+	var dmg := r.damage * _facing_scale(target, from)
+	var owner_slot := _owner_slot(ei)
+	if owner_slot >= 0 and _program[owner_slot] == "ghost":
+		var thresh := _eff_clock_speed(owner_slot) * 0.65
+		if player_vel[owner_slot].length_squared() >= thresh * thresh:
+			dmg *= 1.20
+	queue.append(HitQueue.Kind.DAMAGE, ei, target, enemies.generation[target], dmg)
 	if r.corruption > 0.0 and r.has_tag(&"corruption"):
 		queue.append(HitQueue.Kind.CORRUPTION, ei, target, enemies.generation[target], r.corruption)
 	if r.slow_amount > 0.0 and r.slow_duration > 0.0 and r.has_tag(&"slow"):
@@ -3330,6 +3498,18 @@ func _damage_player(slot: int, amount: float) -> void:
 		var r: ResolvedExploit = resolved[ei]
 		if not r.inert and r.trigger_kind == Module.TriggerKind.ON_DAMAGE_TAKEN:
 			_try_event_fire(ei, r)
+	if _program[slot] == "bulwark" and player_shield[slot] > 0.0:
+		var reflect_dmg := 18.0 * float(subnet)
+		var origin := player_pos[slot]
+		var r2 := 140.0 * 140.0
+		var gid := _gid(slot, 0)
+		for e in enemies.count:
+			if enemies.state[e] != Population.ALIVE:
+				continue
+			if _arriving[e] > 0.0 or _submerged[e] != 0 or _boss_shielded(e):
+				continue
+			if enemies.pos[e].distance_squared_to(origin) <= r2:
+				queue.append(HitQueue.Kind.DAMAGE, gid, e, enemies.generation[e], reflect_dmg)
 	# The shield is in the way, so it pays first and unmitigated: armour reducing
 	# a hit the shield was going to eat entirely would make the two multiply.
 	if player_shield[slot] > 0.0:
@@ -4011,6 +4191,9 @@ func _on_flip(i: int) -> void:
 ## one offensive stat that folds across players rather than per owner.
 func _botnet_cap() -> int:
 	var cap := BOTNET_BASE_CAP + (4 if route_active == 2 else 0)
+	for s in SessionRules.MAX_PLAYERS:
+		if slot_state[s] == SlotState.LIVE and _program[s] == "virus":
+			cap += 4
 	for r in resolved:
 		if r != null:
 			cap += int(r.botnet_cap)
@@ -4465,6 +4648,11 @@ func _advance_subnet() -> void:
 		_refuse_generation(error)
 		return
 	_allocate_zone_state()
+	_skill_cd.fill(0.0)
+	_skill_active.fill(0.0)
+	_skill_dir.fill(Vector2.RIGHT)
+	_virus_aura_acc.fill(0.0)
+	_flags.fill(0)
 	for s in _live_slots():
 		player_pos[s] = terrain.spawner_pos(0, s)
 		player_prev_pos[s] = player_pos[s]
@@ -5964,7 +6152,8 @@ func _build_manifest() -> void:
 	for prop in ["slot_state", "player_pos", "player_prev_pos", "player_vel",
 			"player_facing", "player_health", "player_iframe", "player_shield",
 			"_parked_health", "_low_armed", "_zone_slow_player", "kills", "flips",
-			"inputs", "aims"]:
+			"inputs", "aims", "_skill_cd", "_skill_active", "_skill_dir",
+			"_virus_aura_acc", "_flags"]:
 		f.append(["run", prop, SH, "", []])
 	f.append(["run", "@loadouts", SH, "", ["loadouts"]])
 	f.append(["offers", "seq", SH, "", []])
@@ -6008,7 +6197,7 @@ func _build_manifest() -> void:
 		f.append(["rng_card%d" % s, "state", SH, "", ["_card_rng"]])
 	# --- the ring window: recovery continuity only, never hashed --------------
 	f.append(["lockstep", "@ring", SNAPSHOT | VARLEN, "",
-		["_moves", "_aims", "_cards", "_targets", "_offers", "_tick_tag", "_have"]])
+		["_moves", "_aims", "_cards", "_targets", "_offers", "_flags", "_tick_tag", "_have"]])
 	STATE_FIELDS = f
 
 	NOT_IN_MANIFEST = {
@@ -6037,8 +6226,9 @@ func _build_manifest() -> void:
 			"_stall_slots": "diagnostics: attributed above the guard, never read by it",
 			"_netlog": "diagnostics: reports the tick, never read by it",
 			"_local_choice": "local staged input, not yet a record",
+			"_skill_pressed_local": "local latched skill input, cleared on submit",
 			"_rec_moves": "take buffer", "_rec_aims": "take buffer", "_rec_cards": "take buffer",
-			"_rec_targets": "take buffer", "_rec_offers": "take buffer",
+			"_rec_targets": "take buffer", "_rec_offers": "take buffer", "_rec_flags": "take buffer",
 			"_modules": "constant table cache", "_module_index": "constant",
 			"_recipes": "constant table cache", "_recipe_index": "constant",
 			"_tracer_index": "constant",
@@ -6064,7 +6254,8 @@ func _build_manifest() -> void:
 			"enemy_types": "constant", "resolved": "derived: _recompile on restore",
 			"_buf": "scratch", "_counts": "scratch", "_pos_arrays": "scratch",
 			"_skips": "scratch", "_unlocked": "derived from the descriptor counters",
-			"input_override": "test seam", "aim_override": "test seam",
+			"input_override": "test seam", "aim_override": "test seam", "skill_override": "test seam",
+			"_program": "derived from immutable descriptor roster",
 			"_mouse_iso": "local presentation: the cursor",
 			"_mouse_aim_left": "local presentation: mouse aim countdown",
 			"external_drive": "test seam", "inputs": "",
@@ -6553,6 +6744,26 @@ func _valid_value(key: String, prop: String, v) -> bool:
 				for w in v:
 					if w < 0:
 						return false
+			"_skill_cd":
+				for x in v:
+					if not is_finite(x) or x < 0.0 or x > 30.0:
+						return false
+			"_skill_active":
+				for x in v:
+					if not is_finite(x) or x < 0.0 or x > 10.0:
+						return false
+			"_skill_dir":
+				for d in v:
+					if not d.is_finite() or d.length_squared() > 1.01:
+						return false
+			"_virus_aura_acc":
+				for x in v:
+					if not is_finite(x) or x < 0.0 or x > 1.0:
+						return false
+			"_flags":
+				for b in v:
+					if b > 1:
+						return false
 	if key == "offers":
 		match prop:
 			"seq":
@@ -6560,7 +6771,7 @@ func _valid_value(key: String, prop: String, v) -> bool:
 					if x < 0 or x >= OfferManager.SEQ_MAX:
 						return false
 			"rerolls_left":
-				var rcap := OfferManager.starting_rerolls(SaveGame.BUFF_MAX)
+				var rcap := OfferManager.starting_rerolls(SaveGame.BUFF_MAX) + 1
 				for x in v:
 					if x < 0 or x > rcap:
 						return false
