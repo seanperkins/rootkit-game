@@ -363,7 +363,7 @@ func every_emitted_fx_kind_is_drawn() -> void:
 		counts[k] = counts.get(k, 0) + 1
 		_check_true("FxKind.%s has a draw arm" % k, draw_body.contains("FxKind.%s:" % k))
 	_check("emit sites per kind are as pinned",
-		counts, {"RIPPLE": 2, "DASH": 1, "BOLT": 2, "BEAM": 1, "WEDGE": 1, "PULSE": 2, "BLAST": 1})
+		counts, {"RIPPLE": 2, "DASH": 1, "BOLT": 2, "BEAM": 1, "WEDGE": 1, "PULSE": 3, "BLAST": 2})
 	finished["every_emitted_fx_kind_is_drawn"] = true
 
 func aim_overrides_movement_facing() -> void:
