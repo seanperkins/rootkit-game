@@ -13,7 +13,8 @@ var finished := {}
 
 const PORT := 43217
 const CASES := ["reliable_input_survives_withheld_polling", "one_relay_bundle_per_tick",
-	"a_snapshot_does_not_delay_input", "pings_and_counters", "tick_windows_are_distinct",
+	"a_snapshot_does_not_delay_input", "pings_and_counters",
+	"flags_round_trip_over_loopback", "tick_windows_are_distinct",
 	"foreign_envelopes_are_refused", "a_join_after_start_is_refused",
 	"malformed_packets_are_counted_then_cut", "silence_parks_after_three_seconds",
 	"a_refused_joiner_reaches_a_session_knowing_client"]
@@ -39,6 +40,7 @@ func _initialize() -> void:
 	a_snapshot_does_not_delay_input()
 	a_refused_joiner_reaches_a_session_knowing_client()
 	pings_and_counters()
+	flags_round_trip_over_loopback()
 	tick_windows_are_distinct()
 	foreign_envelopes_are_refused()
 	a_join_after_start_is_refused()
@@ -237,6 +239,57 @@ func pings_and_counters() -> void:
 	_check("the stats snapshot carries the diagnostics",
 		host_t.net_stats().has("ping") and client_t.net_stats().has("packets_out"), true)
 	finished["pings_and_counters"] = true
+
+## FLAG_SKILL travels both ways over real ENet loopback — client INPUT -> host
+## ring + relay -> client ring — and survives boundary hold/release.
+func flags_round_trip_over_loopback() -> void:
+	var malformed_before: int = host_t.malformed_total + client_t.malformed_total
+	var aim_c := Vector2(0.0, -1.0)
+	var aim_h := Vector2(1.0, 0.0)
+	client_t.send_input(8, Vector2.RIGHT, -1, -1, -1, aim_c, Lockstep.FLAG_SKILL)
+	host_t.send_input(8, Vector2.LEFT, -1, -1, -1, aim_h, Lockstep.FLAG_SKILL)
+	_pump(40)
+	host_t.flush_relay(8)
+	_pump(40)
+	_check_true("host received flagged tick 8 from client", _has(hs.lockstep, 1, 8))
+	_check_true("client received flagged tick 8 from host relay",
+		_has(cs.lockstep, 0, 8) and _has(cs.lockstep, 1, 8))
+	# Check host ring's stored flag for slot 1 via take after advancing to tick 8.
+	var o := [PackedVector2Array(), PackedInt32Array(), PackedInt32Array(),
+		PackedInt32Array(), PackedVector2Array(), PackedByteArray()]
+	for a in o:
+		a.resize(SessionRules.MAX_PLAYERS)
+	for t in range(hs.lockstep.executed, 9):
+		hs.lockstep.submit(0, t, Vector2.ZERO, -1, -1, -1)
+		hs.lockstep.submit(1, t, Vector2.ZERO, -1, -1, -1)
+	for t in range(hs.lockstep.executed, 8):
+		hs.lockstep.take(t, o[0], o[1], o[2], o[3], o[4], o[5])
+	_check_true("host takes tick 8", hs.lockstep.take(8, o[0], o[1], o[2], o[3], o[4], o[5]))
+	_check("client's FLAG_SKILL reached host ring", o[5][1], Lockstep.FLAG_SKILL)
+	# Check client ring's relayed flags for both slots at tick 8.
+	for t in range(cs.lockstep.executed, 9):
+		cs.lockstep.submit(0, t, Vector2.ZERO, -1, -1, -1)
+		cs.lockstep.submit(1, t, Vector2.ZERO, -1, -1, -1)
+	for t in range(cs.lockstep.executed, 8):
+		cs.lockstep.take(t, o[0], o[1], o[2], o[3], o[4], o[5])
+	_check_true("client takes tick 8", cs.lockstep.take(8, o[0], o[1], o[2], o[3], o[4], o[5]))
+	_check("host's FLAG_SKILL reached client via relay", o[5][0], Lockstep.FLAG_SKILL)
+	_check("client's FLAG_SKILL echoed back via relay", o[5][1], Lockstep.FLAG_SKILL)
+	# Boundary hold/release preserves flags across a ring reset.
+	client_t.arm_boundary(9)
+	host_t.send_input(10, Vector2.DOWN, -1, -1, -1, Vector2.ZERO, Lockstep.FLAG_SKILL)
+	host_t.flush_relay(10)
+	_pump(40)
+	cs.lockstep = _ring()
+	cs.lockstep.executed = 10
+	client_t.release_boundary()
+	cs.lockstep.submit(1, 10, Vector2.ZERO, -1, -1, -1)
+	_check_true("client takes tick 10 after boundary release",
+		cs.lockstep.take(10, o[0], o[1], o[2], o[3], o[4], o[5]))
+	_check("FLAG_SKILL survived boundary hold/release", o[5][0], Lockstep.FLAG_SKILL)
+	_check("no malformed packets during flag round-trip",
+		host_t.malformed_total + client_t.malformed_total, malformed_before)
+	finished["flags_round_trip_over_loopback"] = true
 
 ## The codec keeps three separate windows: input records ahead of executed,
 ## checksum reports behind it, and announced boundaries a delay-plus-margin

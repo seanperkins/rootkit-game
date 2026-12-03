@@ -161,3 +161,13 @@ netinfo={
 "events": [Object(InputEventKey,"physical_keycode":4194332,"pressed":false,"echo":false,"script":null)
 ]
 }
+skill={
+"deadzone": 0.5,
+"events": [Object(InputEventKey,"physical_keycode":32,"pressed":false,"echo":false,"script":null)
+, Object(InputEventKey,"physical_keycode":4194325,"pressed":false,"echo":false,"script":null)
+, Object(InputEventKey,"physical_keycode":69,"pressed":false,"echo":false,"script":null)
+, Object(InputEventJoypadButton,"button_index":9,"pressed":false,"script":null)
+, Object(InputEventJoypadButton,"button_index":10,"pressed":false,"script":null)
+, Object(InputEventJoypadButton,"button_index":2,"pressed":false,"script":null)
+]
+}

@@ -17,6 +17,7 @@ class_name Lockstep extends RefCounted
 
 const RING := 128
 const _MASK := RING - 1        # RING is a power of two, so tick & _MASK is tick % RING
+const FLAG_SKILL := 1          # bit 0: active skill activation intent
 
 var executed: int = 0
 var delay: int = 0
@@ -39,6 +40,7 @@ var _aims: PackedVector2Array
 var _cards: PackedInt32Array
 var _targets: PackedInt32Array
 var _offers: PackedInt32Array
+var _flags: PackedByteArray
 ## Absolute tick each cell currently holds, or -1 when empty.
 var _tick_tag: PackedInt32Array
 ## Bitmask of slots whose record is present in each cell.
@@ -59,6 +61,7 @@ func _init(players: int = 1, delay_value: int = 0) -> void:
 	_cards = PackedInt32Array(); _cards.resize(cells)
 	_targets = PackedInt32Array(); _targets.resize(cells)
 	_offers = PackedInt32Array(); _offers.resize(cells)
+	_flags = PackedByteArray(); _flags.resize(cells)
 	_tick_tag = PackedInt32Array(); _tick_tag.resize(RING); _tick_tag.fill(-1)
 	_have = PackedInt32Array(); _have.resize(RING)
 	# Every roster slot starts LIVE and PRESENT; the run marks deaths, parks, and
@@ -105,7 +108,7 @@ func _valid_slot(slot: int) -> bool:
 ## is dropped. The record's field VALUES are stored verbatim — sanitation is the
 ## application's job, not the ring's.
 func submit(slot: int, tick: int, move: Vector2, card: int, target: int,
-		offer: int, aim: Vector2 = Vector2.ZERO) -> bool:
+		offer: int, aim: Vector2 = Vector2.ZERO, flags: int = 0) -> bool:
 	if not _valid_slot(slot):
 		return false
 	if (_present_mask & (1 << slot)) == 0:
@@ -125,6 +128,7 @@ func submit(slot: int, tick: int, move: Vector2, card: int, target: int,
 	_cards[idx] = card
 	_targets[idx] = target
 	_offers[idx] = offer
+	_flags[idx] = flags & 0xFF
 	_have[cell] |= 1 << slot
 	return true
 
@@ -167,11 +171,12 @@ func missing(tick: int) -> PackedInt32Array:
 ## false without touching executed if T is not the next tick or is not ready. The
 ## consumed cell is left tagged so the retained-report window and recovery can
 ## still read it; it recycles naturally when tick T + RING reuses it.
-## `out_aims` is optional: it is written only when it is at least MAX_PLAYERS
-## long, so a four-buffer caller that has no use for the aim is unchanged.
+## `out_aims` and `out_flags` are optional: each is written only when it is at
+## least MAX_PLAYERS long, so callers that do not read them are unchanged.
 func take(tick: int, out_moves: PackedVector2Array, out_cards: PackedInt32Array,
 		out_targets: PackedInt32Array, out_offers: PackedInt32Array,
-		out_aims: PackedVector2Array = PackedVector2Array()) -> bool:
+		out_aims: PackedVector2Array = PackedVector2Array(),
+		out_flags: PackedByteArray = PackedByteArray()) -> bool:
 	if tick != executed:
 		return false
 	if not ready(tick):
@@ -180,6 +185,7 @@ func take(tick: int, out_moves: PackedVector2Array, out_cards: PackedInt32Array,
 	var tagged := _tick_tag[cell] == tick
 	var have := _have[cell] if tagged else 0
 	var want_aims := out_aims.size() >= SessionRules.MAX_PLAYERS
+	var want_flags := out_flags.size() >= SessionRules.MAX_PLAYERS
 	for slot in SessionRules.MAX_PLAYERS:
 		if tagged and (have & (1 << slot)) != 0:
 			var idx := cell * SessionRules.MAX_PLAYERS + slot
@@ -189,6 +195,8 @@ func take(tick: int, out_moves: PackedVector2Array, out_cards: PackedInt32Array,
 			out_offers[slot] = _offers[idx]
 			if want_aims:
 				out_aims[slot] = _aims[idx]
+			if want_flags:
+				out_flags[slot] = _flags[idx]
 		else:
 			out_moves[slot] = Vector2.ZERO
 			out_cards[slot] = -1
@@ -196,6 +204,8 @@ func take(tick: int, out_moves: PackedVector2Array, out_cards: PackedInt32Array,
 			out_offers[slot] = -1
 			if want_aims:
 				out_aims[slot] = Vector2.ZERO
+			if want_flags:
+				out_flags[slot] = 0
 	executed = tick + 1
 	return true
 
@@ -216,6 +226,7 @@ func prime(first: int, last: int) -> void:
 			_cards[idx] = -1
 			_targets[idx] = -1
 			_offers[idx] = -1
+			_flags[idx] = 0
 
 ## Whether slot's record for tick T is in the ring. Parking reads this: the
 ## host parks a dropped slot at its first tick with no record.
@@ -244,6 +255,7 @@ func prime_slot(slot: int, first: int, last: int) -> void:
 		_cards[idx] = -1
 		_targets[idx] = -1
 		_offers[idx] = -1
+		_flags[idx] = 0
 		_have[cell] |= 1 << slot
 
 # ------------------------------------------------------------- checksums ---
@@ -320,6 +332,7 @@ func snapshot_window(after_tick: int) -> Dictionary:
 	var cards := PackedInt32Array()
 	var targets := PackedInt32Array()
 	var offers := PackedInt32Array()
+	var flags := PackedByteArray()
 	for t in range(after_tick + 1, after_tick + delay + 1):
 		var cell := t & _MASK
 		if _tick_tag[cell] != t:
@@ -335,8 +348,10 @@ func snapshot_window(after_tick: int) -> Dictionary:
 			cards.append(_cards[idx])
 			targets.append(_targets[idx])
 			offers.append(_offers[idx])
+			flags.append(_flags[idx])
 	return {"after": after_tick, "delay": delay, "ticks": ticks, "slots": slots,
-		"moves": moves, "aims": aims, "cards": cards, "targets": targets, "offers": offers}
+		"moves": moves, "aims": aims, "cards": cards, "targets": targets,
+		"offers": offers, "flags": flags}
 
 ## Merge a snapshot window into the ring WITHOUT overwriting any record already
 ## present — a cell whose record arrived on channel 0 while the snapshot was in
@@ -353,13 +368,15 @@ func merge_window(raw, after_tick: int) -> bool:
 	var raw_cards = raw.get("cards", null)
 	var raw_targets = raw.get("targets", null)
 	var raw_offers = raw.get("offers", null)
+	var raw_flags = raw.get("flags", null)
 	if typeof(raw_ticks) != TYPE_PACKED_INT32_ARRAY \
 			or typeof(raw_slots) != TYPE_PACKED_INT32_ARRAY \
 			or typeof(raw_moves) != TYPE_PACKED_VECTOR2_ARRAY \
 			or typeof(raw_aims) != TYPE_PACKED_VECTOR2_ARRAY \
 			or typeof(raw_cards) != TYPE_PACKED_INT32_ARRAY \
 			or typeof(raw_targets) != TYPE_PACKED_INT32_ARRAY \
-			or typeof(raw_offers) != TYPE_PACKED_INT32_ARRAY:
+			or typeof(raw_offers) != TYPE_PACKED_INT32_ARRAY \
+			or typeof(raw_flags) != TYPE_PACKED_BYTE_ARRAY:
 		return false
 	var ticks: PackedInt32Array = raw_ticks
 	var slots: PackedInt32Array = raw_slots
@@ -368,9 +385,10 @@ func merge_window(raw, after_tick: int) -> bool:
 	var cards: PackedInt32Array = raw_cards
 	var targets: PackedInt32Array = raw_targets
 	var offers: PackedInt32Array = raw_offers
+	var flags: PackedByteArray = raw_flags
 	var n: int = ticks.size()
 	if slots.size() != n or moves.size() != n or aims.size() != n or cards.size() != n \
-			or targets.size() != n or offers.size() != n:
+			or targets.size() != n or offers.size() != n or flags.size() != n:
 		return false
 	for k in n:
 		var t: int = ticks[k]
@@ -393,5 +411,6 @@ func merge_window(raw, after_tick: int) -> bool:
 		_cards[idx] = cards[k]
 		_targets[idx] = targets[k]
 		_offers[idx] = offers[k]
+		_flags[idx] = flags[k]
 		_have[cell] |= 1 << slot
 	return true
