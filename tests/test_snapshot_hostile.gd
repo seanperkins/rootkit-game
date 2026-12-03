@@ -123,6 +123,26 @@ func shapes_are_checked_before_writes() -> void:
 	_refused(r, "an out-of-range arena", _mutated(r, "terrain", "current", 99))
 	_refused(r, "an offer table of the wrong shape",
 		_mutated(r, "offers", "@offers", [1, 2, 3]))
+	_refused(r, "a caches payload of the wrong shape",
+		_mutated(r, "caches", "@caches", [1, 2, 3]))
+	var bad_caches: Dictionary = r.caches.to_dict()
+	bad_caches["cache_count"] = ArenaCaches.MAX_CACHES + 1
+	_refused(r, "a caches payload with cache_count over cap",
+		_mutated(r, "caches", "@caches", bad_caches))
+	var bad_cache_hp: Dictionary = r.caches.to_dict()
+	bad_cache_hp["cache_hp"][0] = bad_cache_hp["cache_max_hp"][0] + 5.0
+	_refused(r, "a caches payload with hp > max_hp",
+		_mutated(r, "caches", "@caches", bad_cache_hp))
+	_refused(r, "a negative out-of-range _magnet_slot",
+		_mutated(r, "run", "_magnet_slot", -2))
+	_refused(r, "an over-cap _magnet_slot",
+		_mutated(r, "run", "_magnet_slot", SessionRules.MAX_PLAYERS))
+	_refused(r, "a negative _magnet_timer",
+		_mutated(r, "run", "_magnet_timer", -0.5))
+	_refused(r, "an oversized _magnet_timer",
+		_mutated(r, "run", "_magnet_timer", 99.0))
+	_refused(r, "a NaN _magnet_timer",
+		_mutated(r, "run", "_magnet_timer", NAN))
 	_refused(r, "a string where a number belongs", _mutated(r, "run", "level", "nine"))
 	# And the unmodified snapshot is still accepted, so the refusals above are
 	# the checks and not a broken codec.

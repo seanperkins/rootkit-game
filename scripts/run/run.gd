@@ -103,6 +103,17 @@ signal fusion_compiled(display_name: String)
 signal offer_waiting(unresolved: int)
 signal run_ended(won: bool, salvage: int)
 signal stats_changed()
+signal chest_opened(summary: String)
+signal theatre_alert(message: String)
+
+const CORRUPT_DMG_BONUS := 1.25
+const SHATTER_RADIUS := 90.0
+const SHATTER_HP_FRAC := 0.35
+const COURIER_FLEE_SECONDS := 25.0
+const SHARD_MERGE_THRESHOLD := 160
+const SHARD_MERGE_GROUP := 5
+const SHARD_TIER1_RADIUS := 64.0
+const SHARD_TIER2_RADIUS := 80.0
 
 var enemies: Population
 var projectiles: Population
@@ -261,6 +272,14 @@ var _execute_immune_type := PackedByteArray()
 ## in, not to the campaign.
 var blocks := Blocks.new()
 var _block_rng := RandomNumberGenerator.new()
+var caches := ArenaCaches.new()
+var _magnet_slot: int = -1
+var _magnet_timer: float = 0.0
+var turbo_mode: bool = false
+var security_level: int = 0
+var _exploit_dmg: PackedFloat32Array
+var _exploit_kills: PackedInt32Array
+var _exploit_flips: PackedInt32Array
 
 const CardMode := OfferManager.CardMode
 
@@ -351,6 +370,7 @@ var _module_index: Dictionary = {}
 var _recipes: Array = []
 var _recipe_index: Dictionary = {}     # fused module id -> RecipeTable index
 var _tracer_index := 0
+var _courier_index := -1
 var _is_miniboss_type: PackedByteArray
 var _homing_sin: PackedFloat64Array
 var _homing_cos: PackedFloat64Array
@@ -1351,6 +1371,8 @@ func _terminal(outcome: int) -> void:
 		# Nobody to confirm with: solo ends on the candidate tick.
 		es.ended = true
 		es.end_outcome = outcome
+		if outcome == NetworkSession.Outcome.WIN:
+			SaveGame.record_win_security(security_level)
 		emit_signal("run_ended", outcome == NetworkSession.Outcome.WIN,
 			salvage if outcome == NetworkSession.Outcome.WIN else 0)
 		return
@@ -1403,6 +1425,8 @@ func receive_end(_c: int, outcome: int) -> void:
 		es.terminated = true
 		emit_signal("run_ended", false, 0)
 		return
+	if outcome == NetworkSession.Outcome.WIN:
+		SaveGame.record_win_security(security_level)
 	emit_signal("run_ended", outcome == NetworkSession.Outcome.WIN,
 		salvage if outcome == NetworkSession.Outcome.WIN else 0)
 
@@ -1415,6 +1439,8 @@ func _confirm_end(outcome: int) -> void:
 	es.end_candidate_pending = false
 	if _transport != null:
 		_transport.send_control(Protocol.Message.END, c, {"outcome": outcome, "hash": 0})
+	if outcome == NetworkSession.Outcome.WIN:
+		SaveGame.record_win_security(security_level)
 	emit_signal("run_ended", outcome == NetworkSession.Outcome.WIN,
 		salvage if outcome == NetworkSession.Outcome.WIN else 0)
 
@@ -1510,8 +1536,11 @@ func _default_solo_session() -> NetworkSession:
 		"counters": SaveGame.session_counters(),
 		"program": SaveGame.string_pref("program"),
 	}
+	var pr := SaveGame.prefs()
+	var turbo := float(pr.get("turbo", 0.0)) > 0.5
+	var sec := clampi(int(pr.get("security_level", 0.0)), 0, SaveGame.max_security())
 	var desc := NetworkSession.validate_descriptor(
-		NetworkSession.solo_descriptor(profile, DEFAULT_SEED))
+		NetworkSession.solo_descriptor(profile, DEFAULT_SEED, "", turbo, sec))
 	return NetworkSession.create(desc, 0, NetworkSession.Role.SOLO)
 
 ## The session's numbers, once. Here rather than at the six run_ended sites:
@@ -1597,6 +1626,9 @@ func _ready() -> void:
 	_fire_cd = PackedFloat32Array(); _fire_cd.resize(gids)
 	_ward_left = PackedFloat32Array(); _ward_left.resize(gids)
 	_shield_left = PackedFloat32Array(); _shield_left.resize(gids)
+	_exploit_dmg = PackedFloat32Array(); _exploit_dmg.resize(gids)
+	_exploit_kills = PackedInt32Array(); _exploit_kills.resize(gids)
+	_exploit_flips = PackedInt32Array(); _exploit_flips.resize(gids)
 	_proj_owner = PackedInt32Array(); _proj_owner.resize(MAX_PROJECTILES)
 	_proj_pierce = PackedInt32Array(); _proj_pierce.resize(MAX_PROJECTILES)
 	_proj_last = PackedInt32Array(); _proj_last.resize(MAX_PROJECTILES)
@@ -1650,6 +1682,8 @@ func _ready() -> void:
 			_packet_filter_index = _k
 		elif enemy_types[_k].id == &"tracer":
 			_tracer_index = _k
+		elif enemy_types[_k].id == &"data_courier":
+			_courier_index = _k
 	_slow_factor = PackedFloat32Array(); _slow_factor.resize(MAX_ENEMIES)
 	_worm_id = PackedInt32Array(); _worm_id.resize(MAX_ENEMIES)
 	_worm_seg = PackedInt32Array(); _worm_seg.resize(MAX_ENEMIES)
@@ -1659,6 +1693,7 @@ func _ready() -> void:
 	_botnet_life = PackedFloat32Array(); _botnet_life.resize(MAX_BOTNET)
 
 	_derive_roster()
+	_populate_caches()
 	# A run exists only after START: from here the roster is frozen and a
 	# HELLO can only be a return to a slot it already holds.
 	_session.started = true
@@ -1777,6 +1812,9 @@ func _allocate_slots() -> void:
 ## every peer, so no process reads another player's save and no two peers can
 ## disagree about a starting build.
 func _derive_roster() -> void:
+	turbo_mode = bool(_session.descriptor.get("turbo", false))
+	security_level = clampi(int(_session.descriptor.get("security_level", 0)), 0, SessionRules.MAX_SECURITY)
+	director.rate_mult = _compute_rate_mult()
 	var table := ModuleTable.by_id()
 	for row in _session.descriptor.get("roster", []):
 		var s: int = int(row["slot"])
@@ -2472,9 +2510,12 @@ func _step1_spawn(dt: float) -> void:
 		else:
 			_spawn_enemy_state(idx, hp, t.behaviour)
 			director.spawned += 1
-	for mb in director.due_minibosses(dt, 25.0 if route_active == 5 else 0.0):
+	var first_adv: float = (25.0 if route_active == 5 else 0.0) + SessionRules.security_miniboss_advance(security_level)
+	for mb in director.due_minibosses(dt, first_adv, turbo_mode):
 		_spawn_miniboss(mb)
-	if director.should_spawn_boss():
+	for ev in director.step_events(turbo_mode):
+		_trigger_wave_event(ev)
+	if director.should_spawn_boss(turbo_mode):
 		director.boss_spawned = true
 		# The network purges its own processes to make room for ICE. Mechanically
 		# this is what makes the boss the fight rather than one target buried in
@@ -2488,6 +2529,131 @@ func _step1_spawn(dt: float) -> void:
 		_worm_cursor.clear()
 		_spawn_boss(ring_slot)
 		emit_signal("stats_changed")
+
+func _compute_rate_mult() -> float:
+	var mult := float(_players)
+	if route_active >= 0:
+		mult *= RouteTable.RATE[route_active]
+	if turbo_mode:
+		mult *= SessionRules.TURBO_RATE_MULT
+	mult *= SessionRules.security_rate_mult(security_level)
+	return mult
+
+func _populate_caches() -> void:
+	caches.reset()
+	_magnet_slot = -1
+	_magnet_timer = 0.0
+	var a: Rect2 = terrain.arena().grow(-120.0)
+	var placer := func(rng: RandomNumberGenerator) -> Vector2:
+		var best := terrain.arena().get_center()
+		for _attempt in 24:
+			var p := Vector2(
+				rng.randf_range(a.position.x, a.end.x),
+				rng.randf_range(a.position.y, a.end.y))
+			p = terrain.nearest_open(p)
+			var far_enough := true
+			for s in SessionRules.MAX_PLAYERS:
+				if slot_state[s] == SlotState.LIVE \
+						and p.distance_squared_to(player_pos[s]) < 260.0 * 260.0:
+					far_enough = false
+					break
+			if far_enough:
+				return p
+			best = p
+		return best
+	caches.populate(SessionRules.security_cache_count(security_level),
+		30.0 * float(subnet), placer, _rng)
+
+func _trigger_wave_event(ev: int) -> void:
+	var s := _next_live_cycle()
+	if s < 0:
+		return
+	var route_hp: float = RouteTable.HP[route_active] if route_active >= 0 else 1.0
+	match ev:
+		SpawnDirector.EventKind.RING:
+			var t = enemy_types[0]
+			var hp: float = t.integrity * _hp_mult() * route_hp
+			for k in 20:
+				var p := _spawn_at(player_pos[s] + DetMath.unit(TAU * float(k) / 20.0) * 360.0)
+				var idx := enemies.spawn(p, Vector2.ZERO, hp, ENEMY_RADIUS, 0)
+				if idx >= 0:
+					_spawn_enemy_state(idx, hp, t.behaviour)
+					director.spawned += 1
+				else:
+					director.dropped += 1
+			feel.emit("wave_alert")
+			emit_signal("theatre_alert", "CLOSING RING DETECTED")
+		SpawnDirector.EventKind.STAMPEDE:
+			var ang := _rng.randf() * TAU
+			var dir := DetMath.unit(ang)
+			var perp := Vector2(-dir.y, dir.x)
+			var centre := _spawn_at(player_pos[s] + dir * 520.0)
+			var sweep_dir := (player_pos[s] - centre).normalized()
+			if sweep_dir.length_squared() < 0.01:
+				sweep_dir = -dir
+			_fx.append([FxKind.BEAM, centre, sweep_dir, 560.0, FX_LIFE * 6.0, Color(2.2, 0.75, 0.35)])
+			for k in 16:
+				var ti := _tracer_index if (k % 2 == 0) else WORM_TYPE
+				var t = enemy_types[ti]
+				var hp: float = t.integrity * _hp_mult() * route_hp
+				var p := _spawn_at(centre + perp * ((float(k) - 7.5) * 28.0))
+				var idx := enemies.spawn(p, Vector2.ZERO, hp, ENEMY_RADIUS, ti)
+				if idx >= 0:
+					_spawn_enemy_state(idx, hp, t.behaviour)
+					director.spawned += 1
+				else:
+					director.dropped += 1
+			feel.emit("wave_alert")
+			emit_signal("theatre_alert", "STAMPEDE VECTOR")
+		SpawnDirector.EventKind.COURIER:
+			if _courier_index < 0:
+				return
+			var ca := _rng.randf() * TAU
+			var cpos := _spawn_at(player_pos[s] + DetMath.unit(ca) * SPAWN_RING)
+			var ct = enemy_types[_courier_index]
+			var chp: float = ct.integrity * _hp_mult()
+			var cidx := enemies.spawn(cpos, Vector2.ZERO, chp, 16.0, _courier_index)
+			if cidx >= 0:
+				_spawn_enemy_state(cidx, chp, ct.behaviour)
+				_ai_timer[cidx] = COURIER_FLEE_SECONDS
+				director.spawned += 1
+			else:
+				director.dropped += 1
+			feel.emit("courier_arrive")
+			emit_signal("theatre_alert", "DATA COURIER DETECTED")
+
+func active_courier_pos() -> Vector2:
+	if _courier_index < 0:
+		return Vector2(INF, INF)
+	for i in enemies.count:
+		if enemies.state[i] == Population.ALIVE and enemies.type_index[i] == _courier_index:
+			return enemies.pos[i]
+	return Vector2(INF, INF)
+
+func exploit_report(slot: int) -> Array:
+	var out := []
+	if slot < 0 or slot >= loadouts.size() or loadouts[slot] == null:
+		return out
+	var lo: Loadout = loadouts[slot]
+	var sub_sec := SessionRules.TURBO_SUBNET_SECONDS if turbo_mode else SpawnDirector.SUBNET_SECONDS
+	var elapsed_total := maxf(1.0, float(maxi(subnet - 1, 0)) * sub_sec + (director.elapsed if director != null else 0.0))
+	for e in mini(lo.exploits.size(), GID_STRIDE):
+		var ex: Exploit = lo.exploits[e]
+		if ex == null or ex.vector == null:
+			continue
+		var gid := _gid(slot, e)
+		var dmg: float = _exploit_dmg[gid] if gid < _exploit_dmg.size() else 0.0
+		var k: int = _exploit_kills[gid] if gid < _exploit_kills.size() else 0
+		var fl: int = _exploit_flips[gid] if gid < _exploit_flips.size() else 0
+		out.append({
+			"name": ex.vector.module.display_name,
+			"rank": ex.vector.rank,
+			"damage": dmg,
+			"dps": dmg / elapsed_total,
+			"kills": k,
+			"flips": fl,
+		})
+	return out
 
 ## Longer worms later in the run: two segments at the start, up to six by the
 ## time ICE arrives.
@@ -2674,6 +2840,16 @@ func _step2_integrate(dt: float) -> void:
 	# The players have moved for this tick; pack the LIVE positions once for
 	# every per-entity scan that follows.
 	_refresh_live_cache()
+	caches.step_pickups(dt)
+	for s in SessionRules.MAX_PLAYERS:
+		if slot_state[s] != SlotState.LIVE:
+			continue
+		var picked := caches.collect_near(player_pos[s], pickup_radius[s])
+		for kind in picked:
+			_collect_pickup(s, kind)
+		var csub := caches.collect_chest_near(player_pos[s])
+		if csub > 0:
+			_open_chest(s, csub)
 	for wi in _ward_left.size():
 		if _ward_left[wi] > 0.0 and _is_live(_owner_slot(wi)):
 			_ward_left[wi] -= dt
@@ -2838,7 +3014,20 @@ func _step2_integrate(dt: float) -> void:
 	# nobody can see. A shard inside two players' reach still goes to the
 	# NEAREST, as it always did.
 	var nlive := _live_pos.size()
-	if nlive > 0 and shards.count > 0:
+	if _magnet_timer > 0.0:
+		_magnet_timer = maxf(0.0, _magnet_timer - dt)
+		if _magnet_timer <= 0.0:
+			_magnet_slot = -1
+		elif _is_live(_magnet_slot) and shards.count > 0:
+			var mp := player_pos[_magnet_slot]
+			for si in shards.count:
+				if shards.state[si] != Population.ALIVE:
+					continue
+				var md_v := mp - shards.pos[si]
+				var mdist := md_v.length()
+				if mdist > 0.01:
+					shards.pos[si] += (md_v / mdist) * minf(620.0 * dt, mdist)
+	elif nlive > 0 and shards.count > 0:
 		for k in nlive:
 			var ms: int = _live_of[k]
 			var sp := _live_pos[k]
@@ -2860,6 +3049,161 @@ func _step2_integrate(dt: float) -> void:
 				var d := sp - spos
 				if d.length() < reach:
 					shards.pos[si] += d.normalized() * 300.0 * dt
+	if tick % 30 == 0 and shards.count > SHARD_MERGE_THRESHOLD:
+		_merge_shards()
+
+func _collect_pickup(s: int, kind: int) -> void:
+	var origin := player_pos[s]
+	match kind:
+		ArenaCaches.DropKind.REPAIR:
+			var r2 := 260.0 * 260.0
+			for t in SessionRules.MAX_PLAYERS:
+				if slot_state[t] == SlotState.LIVE and player_pos[t].distance_squared_to(origin) <= r2:
+					_heal_player(t, _eff_integrity(t) * 0.25)
+			feel.emit("pickup_repair")
+			emit_signal("stats_changed")
+		ArenaCaches.DropKind.MAGNET:
+			_magnet_slot = s
+			_magnet_timer = 3.0
+			feel.emit("pickup_magnet")
+		ArenaCaches.DropKind.EMP:
+			var emp_r2 := 320.0 * 320.0
+			var emp_dmg := 40.0 * float(subnet)
+			var gid := _gid(s, 0)
+			var src := gid if (gid >= 0 and gid < resolved.size() and resolved[gid] != null) else -1
+			for e in enemies.count:
+				if enemies.state[e] != Population.ALIVE:
+					continue
+				if _arriving[e] > 0.0 or _submerged[e] != 0 or _boss_shielded(e):
+					continue
+				if enemies.pos[e].distance_squared_to(origin) <= emp_r2:
+					queue.append(HitQueue.Kind.DAMAGE, src, e, enemies.generation[e], emp_dmg)
+			var hi := 0
+			while hi < hostiles.count:
+				if hostiles.pos[hi].distance_squared_to(origin) <= emp_r2:
+					_hostile_life[hi] = _hostile_life[hostiles.count - 1]
+					hostiles.despawn(hi)
+				else:
+					hi += 1
+			_fx.append([FxKind.PULSE, origin, Vector2.RIGHT, 320.0, FX_LIFE * 2.5, Color(0.4, 1.9, 2.2)])
+			feel.emit("pickup_emp")
+		ArenaCaches.DropKind.SALVAGE:
+			salvage += 60 * subnet
+			emit_signal("stats_changed")
+			feel.emit("pickup")
+
+func _open_chest(collector: int, csub: int) -> void:
+	var bonus := 100 * csub
+	salvage += bonus
+	var summary := "LOOT CHEST // +%d SALVAGE" % bonus
+	for t in SessionRules.MAX_PLAYERS:
+		if slot_state[t] != SlotState.LIVE:
+			continue
+		var pairs := _fusion_pairs(t)
+		if not pairs.is_empty():
+			_open_offer(t, OfferKind.FUSION, pairs)
+			if t == local_slot:
+				summary = "LOOT CHEST // FUSION READY (+%d SALVAGE)" % bonus
+		else:
+			var lo: Loadout = loadouts[t]
+			var upgradable := []
+			if lo != null:
+				for ex in lo.exploits:
+					for em in ex.equipped():
+						if em.can_rank_up():
+							upgradable.append(em)
+			if not upgradable.is_empty():
+				var pick: EquippedModule = upgradable[_card_rng[t].randi_range(0, upgradable.size() - 1)]
+				pick.rank += 1
+				_recompile(t)
+				if t == local_slot:
+					summary = "LOOT CHEST // %s R%d (+%d SALVAGE)" % [pick.module.display_name, pick.rank, bonus]
+			else:
+				salvage += 50
+				if t == local_slot:
+					summary = "LOOT CHEST // MAXED (+%d SALVAGE)" % (bonus + 50)
+	_hitstop()
+	_fx.append([FxKind.BLAST, player_pos[collector], Vector2.RIGHT, 120.0, FX_LIFE * 2.2, Color(2.0, 1.65, 0.35)])
+	feel.add_trauma(0.45)
+	feel.emit("chest_open")
+	emit_signal("stats_changed")
+	emit_signal("chest_opened", summary)
+
+func _damage_caches(pos: Vector2, radius: float, dmg: float) -> void:
+	if dmg <= 0.0 or caches.cache_count <= 0:
+		return
+	var broken := caches.damage_in_radius(pos, radius, dmg)
+	for ci in broken:
+		_fx.append([FxKind.BLAST, caches.cache_pos[ci], Vector2.RIGHT, 42.0, FX_LIFE * 1.6, Color(0.45, 2.0, 1.35)])
+		feel.emit("cache_break")
+
+func _merge_shards() -> void:
+	_merge_shard_tier(0, 1, 5.0, 8.0, SHARD_TIER1_RADIUS)
+	_merge_shard_tier(1, 2, 25.0, 10.0, SHARD_TIER2_RADIUS)
+
+func _merge_shard_tier(from_tier: int, to_tier: int, new_xp: float,
+		new_radius: float, radius: float) -> void:
+	var n := shards.count
+	if n < SHARD_MERGE_GROUP:
+		return
+	var inv_cell := 1.0 / radius
+	var dist_sq := radius * radius
+	var buckets := {}
+	var eligible := PackedInt32Array()
+	for i in n:
+		if shards.state[i] != Population.ALIVE or shards.type_index[i] != from_tier:
+			continue
+		eligible.append(i)
+		var p := shards.pos[i]
+		var cx := int(floor(p.x * inv_cell))
+		var cy := int(floor(p.y * inv_cell))
+		var key := Vector2i(cx, cy)
+		if not buckets.has(key):
+			buckets[key] = [i]
+		else:
+			(buckets[key] as Array).append(i)
+	if eligible.size() < SHARD_MERGE_GROUP:
+		return
+	var merged_any := false
+	var matches := PackedInt32Array()
+	for i in eligible:
+		if shards.state[i] != Population.ALIVE or shards.type_index[i] != from_tier:
+			continue
+		var anchor := shards.pos[i]
+		var cx := int(floor(anchor.x * inv_cell))
+		var cy := int(floor(anchor.y * inv_cell))
+		matches.clear()
+		for dy in range(-1, 2):
+			for dx in range(-1, 2):
+				var key := Vector2i(cx + dx, cy + dy)
+				if not buckets.has(key):
+					continue
+				var list: Array = buckets[key]
+				for j in list:
+					if j <= i or shards.state[j] != Population.ALIVE or shards.type_index[j] != from_tier:
+						continue
+					if anchor.distance_squared_to(shards.pos[j]) <= dist_sq:
+						matches.append(j)
+						if matches.size() >= SHARD_MERGE_GROUP - 1:
+							break
+				if matches.size() >= SHARD_MERGE_GROUP - 1:
+					break
+			if matches.size() >= SHARD_MERGE_GROUP - 1:
+				break
+		if matches.size() >= SHARD_MERGE_GROUP - 1:
+			shards.type_index[i] = to_tier
+			shards.integrity[i] = new_xp
+			shards.radius[i] = new_radius
+			for j in matches:
+				shards.state[j] = Population.DEAD
+			merged_any = true
+	if merged_any:
+		var k := 0
+		while k < shards.count:
+			if shards.state[k] != Population.ALIVE:
+				shards.despawn(k)
+			else:
+				k += 1
 
 ## Pack the LIVE slots' positions and ids for this tick's per-entity scans.
 func _refresh_live_cache() -> void:
@@ -2998,7 +3342,7 @@ func _step3_rebuild() -> void:
 	_counts[Grid.Pop.SHARD] = shards.count
 	# Rebuilt whole, every tick.
 	for i in enemies.count:
-		_no_grid[i] = 1 if (_submerged[i] != 0 or _arriving[i] > 0.0 or (not _sentinel_exposed and enemies.type_index[i] == _boss_row)) else 0
+		_no_grid[i] = 1 if (enemies.state[i] != Population.ALIVE or _submerged[i] != 0 or _arriving[i] > 0.0 or (not _sentinel_exposed and enemies.type_index[i] == _boss_row)) else 0
 	_skips[Grid.Pop.ENEMY] = _no_grid
 	grid.set_window(_party_window())
 	grid.rebuild(_pos_arrays, _counts, _skips)
@@ -3066,7 +3410,8 @@ func _step4_steer() -> void:
 			var over := (push * 2.2).length_squared() > CHASE_JOSTLE_FORCE * CHASE_JOSTLE_FORCE
 			if over and _chase_jostling[i] == 0: feel.emit_voice(Feel.VOICE_CHASE)
 			_chase_jostling[i] = 1 if over else 0
-		enemies.force[i] = push * 2.2 + terrain.avoid(here, player_pos[ts] - here)
+		var avoid_dir := (here - player_pos[ts]) if enemy_types[enemies.type_index[i]].behaviour == EnemyTable.Behaviour.COURIER else (player_pos[ts] - here)
+		enemies.force[i] = push * 2.2 + terrain.avoid(here, avoid_dir)
 		i += STEER_SLICES
 
 ## Event triggers respond only when off cooldown. Returns false when the
@@ -3150,6 +3495,7 @@ func _emit_vector(ei: int, r: ResolvedExploit) -> void:
 	match r.vector_kind:
 		Module.VectorKind.BROADCAST:
 			_fx.append([FxKind.RIPPLE, at, Vector2.RIGHT, r.radius, FX_LIFE, Color(0.5, 1.7, 1.1)])
+			_damage_caches(at, r.radius, r.damage)
 			var n := grid.query_radius_into(at, r.radius, _buf, Grid.M_ENEMY)
 			for k in mini(n, _buf.size()):
 				_hit(ei, r, Grid.index_of(_buf[k]))
@@ -3159,6 +3505,16 @@ func _emit_vector(ei: int, r: ResolvedExploit) -> void:
 			var dir: Vector2 = player_facing[owner]
 			var mid := at + dir * r.radius * 0.5
 			_fx.append([FxKind.BEAM, at, dir, r.radius, FX_LIFE, Color(2.2, 1.4, 2.6)])
+			if caches.cache_count > 0 and r.damage > 0.0:
+				var cband := BEAM_HALF_WIDTH + ArenaCaches.CACHE_RADIUS
+				for ci in mini(caches.cache_count, ArenaCaches.MAX_CACHES):
+					if caches.cache_alive[ci] == 0:
+						continue
+					var crel := caches.cache_pos[ci] - at
+					var calong := crel.dot(dir)
+					if calong >= -ArenaCaches.CACHE_RADIUS and calong <= r.radius + ArenaCaches.CACHE_RADIUS \
+							and absf(crel.cross(dir)) <= cband:
+						_damage_caches(caches.cache_pos[ci], 0.0, r.damage)
 			var n2 := grid.query_radius_into(mid, r.radius * 0.5 + BEAM_HALF_WIDTH, _buf, Grid.M_ENEMY)
 			var kept := 0
 			var band := BEAM_HALF_WIDTH + ENEMY_RADIUS
@@ -3190,6 +3546,15 @@ func _emit_vector(ei: int, r: ResolvedExploit) -> void:
 			# A broadcast query filtered by ANGLE around the owner's facing.
 			var cdir: Vector2 = player_facing[owner]
 			_fx.append([FxKind.WEDGE, at, cdir, r.radius, FX_LIFE, Color(2.0, 1.6, 0.8)])
+			if caches.cache_count > 0 and r.damage > 0.0:
+				var cr := r.radius + ArenaCaches.CACHE_RADIUS
+				var cr_sq := cr * cr
+				for ci in mini(caches.cache_count, ArenaCaches.MAX_CACHES):
+					if caches.cache_alive[ci] == 0:
+						continue
+					var to_c := caches.cache_pos[ci] - at
+					if to_c.length_squared() <= cr_sq and (to_c.length_squared() < 0.01 or to_c.normalized().dot(cdir) >= COS_CONE_HALF_ANGLE):
+						_damage_caches(caches.cache_pos[ci], 0.0, r.damage)
 			var cn := grid.query_radius_into(at, r.radius, _buf, Grid.M_ENEMY)
 			for k in mini(cn, _buf.size()):
 				var cj := Grid.index_of(_buf[k])
@@ -3201,6 +3566,7 @@ func _emit_vector(ei: int, r: ResolvedExploit) -> void:
 					_hit(ei, r, cj)
 		Module.VectorKind.PULSE:
 			_fx.append([FxKind.PULSE, at, Vector2.RIGHT, r.radius, FX_LIFE * 1.6, Color(0.9, 1.4, 2.2)])
+			_damage_caches(at, r.radius, r.damage)
 			var pn := grid.query_radius_into(at, r.radius, _buf, Grid.M_ENEMY)
 			for k in mini(pn, _buf.size()):
 				var pj := Grid.index_of(_buf[k])
@@ -3262,8 +3628,10 @@ func _emit_vector(ei: int, r: ResolvedExploit) -> void:
 		Module.VectorKind.CHAIN:
 			var t2 := _pick_target(r.radius, r.targeting, at)
 			if t2 < 0:
+				_damage_caches(at, r.radius, r.damage)
 				return
 			_hit(ei, r, t2)
+			_damage_caches(enemies.pos[t2], 120.0, r.damage)
 			_fx.append([FxKind.BOLT, at, enemies.pos[t2] - at, 0.0, FX_LIFE, Color(1.0, 2.2, 1.6)])
 			var from := enemies.pos[t2]
 			var visited := [t2]
@@ -3331,6 +3699,8 @@ func _hit(ei: int, r: ResolvedExploit, target: int,
 		from: Vector2 = Vector2.INF) -> void:
 	if target < 0 or target >= enemies.count:
 		return
+	if _boss_shielded(target):
+		return
 	if from == Vector2.INF:
 		from = player_pos[maxi(_owner_slot(ei), 0)]
 	var dmg := r.damage * _facing_scale(target, from)
@@ -3339,6 +3709,17 @@ func _hit(ei: int, r: ResolvedExploit, target: int,
 		var thresh := _eff_clock_speed(owner_slot) * 0.65
 		if player_vel[owner_slot].length_squared() >= thresh * thresh:
 			dmg *= 1.20
+	if dmg > 0.0 and enemies.corruption[target] > 0.0:
+		dmg *= CORRUPT_DMG_BONUS
+	if dmg > 0.0 and owner_slot >= 0:
+		var crit_chance := float(_sheet[owner_slot].get(&"crit_chance", 0.08))
+		if _rng.randf() < crit_chance:
+			dmg *= float(_sheet[owner_slot].get(&"crit_mult", 1.75))
+			if _numbers_pref:
+				feel.add_number(enemies.pos[target], "%d!" % roundi(dmg), Color(2.0, 1.7, 0.35))
+			feel.emit("crit_hit")
+	if ei >= 0 and ei < _exploit_dmg.size() and dmg > 0.0:
+		_exploit_dmg[ei] += dmg
 	queue.append(HitQueue.Kind.DAMAGE, ei, target, enemies.generation[target], dmg)
 	if r.corruption > 0.0 and r.has_tag(&"corruption"):
 		queue.append(HitQueue.Kind.CORRUPTION, ei, target, enemies.generation[target], r.corruption)
@@ -3365,6 +3746,7 @@ func _detonate(i: int, radius: float) -> void:
 	if r != null and radius > 0.0:
 		feel.add_trauma(0.15)
 		_fx.append([FxKind.BLAST, projectiles.pos[i], Vector2.RIGHT, radius, FX_LIFE * 1.5, Color(2.2, 1.2, 0.5)])
+		_damage_caches(projectiles.pos[i], radius, r.damage)
 		var n := grid.query_radius_into(projectiles.pos[i], radius, _buf,
 			Grid.M_ENEMY)
 		for k in mini(n, _buf.size()):
@@ -3428,11 +3810,34 @@ func _step6_detect(dt: float) -> void:
 	# Projectiles. _proj_last is the hit memory: without it a stateless overlap
 	# test re-hits the same enemy every tick it overlaps, so damage would scale
 	# INVERSELY with projectile speed and pierce would have no meaning.
+	var live_caches := PackedInt32Array()
+	var c_n := mini(caches.cache_count, ArenaCaches.MAX_CACHES)
+	for ci in c_n:
+		if caches.cache_alive[ci] != 0:
+			live_caches.append(ci)
+	var cache_reach := PROJECTILE_RADIUS + ArenaCaches.CACHE_RADIUS
+	var cache_reach_sq := cache_reach * cache_reach
 	for i in projectiles.count:
 		# Travel expiry marks projectiles dead back in step 2, and mines resolve
 		# solely through their proximity fuse + _detonate() in _step2_integrate.
 		if projectiles.state[i] != Population.ALIVE or _mine_left[i] > 0.0:
 			continue
+		if not live_caches.is_empty():
+			var ppos := projectiles.pos[i]
+			var hit_c := false
+			for ci in live_caches:
+				if caches.cache_alive[ci] != 0 and ppos.distance_squared_to(caches.cache_pos[ci]) <= cache_reach_sq:
+					hit_c = true
+					break
+			if hit_c:
+				var pr_c := _resolved(_proj_owner[i])
+				if pr_c != null and pr_c.damage > 0.0:
+					_damage_caches(ppos, PROJECTILE_RADIUS, pr_c.damage)
+					if _orbit_left[i] <= 0.0:
+						_proj_pierce[i] -= 1
+						if _proj_pierce[i] < 0:
+							_expire_projectile(i)
+							continue
 		var n := grid.query_radius_into(projectiles.pos[i],
 			PROJECTILE_RADIUS + ENEMY_RADIUS, _buf, Grid.M_ENEMY)
 		for k in mini(n, _buf.size()):
@@ -3476,14 +3881,14 @@ func _step6_detect(dt: float) -> void:
 				_buf, Grid.M_ENEMY)
 			if n3 > 0:
 				var t = enemy_types[enemies.type_index[Grid.index_of(_buf[0])]]
-				_damage_player(s, t.contact_damage)
+				_damage_player(s, t.contact_damage * SessionRules.security_dmg_mult(security_level))
 		var n4 := grid.query_radius_into(lp, pickup_radius[s], _buf, Grid.M_SHARD)
 		for k in mini(n4, _buf.size()):
 			var sj := Grid.index_of(_buf[k])
 			if shards.state[sj] != Population.ALIVE:
 				continue
 			shards.state[sj] = Population.DEAD
-			_gain_xp(1, s)
+			_gain_xp(maxi(1, roundi(shards.integrity[sj])), s)
 
 func _damage_player(slot: int, amount: float) -> void:
 	# Triggers BEFORE the subtraction, so an on_damage_taken ward is up for the
@@ -3652,6 +4057,8 @@ func _spawn_enemy_state(i: int, hp: float,
 		# a zero timer would have it breaching on the tick it spawned.
 		_ai_timer[i] = AMBUSH_UNDER
 		_submerged[i] = 1
+	elif behaviour == EnemyTable.Behaviour.COURIER:
+		_ai_timer[i] = COURIER_FLEE_SECONDS
 
 ## Which way this enemy should walk to close on the player.
 ##
@@ -3679,7 +4086,7 @@ func _approach_dir(i: int, to_player: Vector2) -> Vector2:
 ## allocations and six hundred virtual calls in the hot path to express six
 ## cases.
 func _behave(i: int, t, dt: float) -> Vector2:
-	var sp: float = t.speed
+	var sp: float = t.speed * SessionRules.security_speed_mult(security_level)
 	if _slow_left[i] > 0.0:
 		sp *= _slow_factor[i]
 	# ONE target for the whole decision, scanned inline over the packed LIVE
@@ -3714,9 +4121,23 @@ func _behave(i: int, t, dt: float) -> Vector2:
 			return _ambush(i, sp, to_player, dt)
 		EnemyTable.Behaviour.RANGED:
 			return _ranged(i, sp, to_player, dt)
+		EnemyTable.Behaviour.COURIER:
+			return _courier(i, sp, to_player, dt)
 		_:
 			return _approach_dir(i, to_player) * sp
 	return _approach_dir(i, to_player) * sp
+
+func _courier(i: int, sp: float, to_player: Vector2, dt: float) -> Vector2:
+	_ai_timer[i] -= dt
+	if _ai_timer[i] <= 0.0:
+		enemies.state[i] = Population.DEAD
+		return Vector2.ZERO
+	var away := -to_player
+	if away.length_squared() < 0.0001:
+		away = Vector2.RIGHT
+	else:
+		away = away.normalized()
+	return away * sp
 
 ## Approach, telegraph, commit, overshoot.
 ##
@@ -3769,7 +4190,7 @@ func _pulse(i: int, dt: float) -> void:
 	for s in SessionRules.MAX_PLAYERS:
 		if slot_state[s] == SlotState.LIVE \
 				and terrain.has_line_of_sight(enemies.pos[i], player_pos[s]):
-			_damage_player(s, PULSE_DAMAGE)
+			_damage_player(s, PULSE_DAMAGE * SessionRules.security_dmg_mult(security_level))
 
 ## Holds its distance and shoots, leading the player.
 func _ranged(i: int, sp: float, to_player: Vector2, dt: float) -> Vector2:
@@ -3813,7 +4234,7 @@ func _step6b_hostiles(dt: float) -> void:
 					continue
 				if hostiles.pos[i].distance_to(player_pos[s]) \
 						< HOSTILE_RADIUS + PLAYER_RADIUS:
-					_damage_player(s, HOSTILE_DAMAGE)
+					_damage_player(s, HOSTILE_DAMAGE * SessionRules.security_dmg_mult(security_level))
 					gone = true
 					break
 		if gone:
@@ -4094,20 +4515,51 @@ func _on_death(i: int) -> void:
 	var ks := _owner_slot(killer_gid)
 	if ks >= 0:
 		kills[ks] += 1
+	if killer_gid >= 0 and killer_gid < _exploit_kills.size():
+		_exploit_kills[killer_gid] += 1
 	feel.emit("kill")
 	feel.add_impact(enemies.pos[i], enemies.pos[i] - player_pos[ks] if ks >= 0 else -enemies.vel[i],
 		enemy_types[enemies.type_index[i]].color, true)
+	if _slow_left[i] > 0.0:
+		var shatter_dmg: float = SHATTER_HP_FRAC * _spawn_hp[i]
+		if shatter_dmg > 0.0:
+			var origin := enemies.pos[i]
+			var r2 := SHATTER_RADIUS * SHATTER_RADIUS
+			var sn := grid.query_radius_into(origin, SHATTER_RADIUS, _buf, Grid.M_ENEMY)
+			for k in mini(sn, _buf.size()):
+				var e := Grid.index_of(_buf[k])
+				if e == i or e < 0 or e >= enemies.count:
+					continue
+				if enemies.state[e] != Population.ALIVE or queue.adjudication[e] != HitQueue.OPEN:
+					continue
+				if _arriving[e] > 0.0 or _submerged[e] != 0 or _boss_shielded(e):
+					continue
+				if enemies.pos[e].distance_squared_to(origin) <= r2:
+					queue.append(HitQueue.Kind.DAMAGE, killer_gid, e, enemies.generation[e], shatter_dmg)
+					if killer_gid >= 0 and killer_gid < _exploit_dmg.size():
+						_exploit_dmg[killer_gid] += shatter_dmg
+		_fx.append([FxKind.BLAST, enemies.pos[i], Vector2.RIGHT, SHATTER_RADIUS, FX_LIFE * 1.6, Color(0.4, 1.9, 2.2)])
+		feel.emit("shatter")
 	if enemies.type_index[i] == _fork_bomb_index \
 			and _split_gen[i] < SPLIT_GENERATIONS:
 		# Flagged, not spawned: this runs inside the drain, and spawning here
 		# pulls entities out from under a pass still adjudicating them.
 		_pending_splits.append([enemies.pos[i], _split_gen[i] + 1,
 			maxf(_spawn_hp[i] * 0.5, 8.0)])
+	if enemies.type_index[i] == _courier_index and _rewarded[i] == 0:
+		_rewarded[i] = 1
+		caches.spawn_chest(enemies.pos[i], subnet)
+		salvage += 150 * subnet
+		_fx.append([FxKind.BLAST, enemies.pos[i], Vector2.RIGHT, 100.0, FX_LIFE * 2.0, Color(2.0, 1.65, 0.35)])
+		feel.emit("courier_kill")
+		emit_signal("theatre_alert", "DATA COURIER INTERCEPTED")
+		emit_signal("stats_changed")
 	if _is_miniboss(enemies.type_index[i]) and _rewarded[i] == 0:
 		# The strongest reward the game has, and deliberately so: it makes
 		# engaging a real decision, and hands a struggling build the thing it
 		# actually needs, which is more build.
 		_rewarded[i] = 1
+		caches.spawn_chest(enemies.pos[i], subnet)
 		salvage += MINIBOSS_SALVAGE
 		pending_levels += 1
 		# Before _offer_cards, which sets `paused` — the release lives above the
@@ -4134,7 +4586,7 @@ func _on_death(i: int) -> void:
 			feel.emit("gate_open")
 			terrain.open_gate()
 			terrain.build_distance_field()
-			collapse_left = COLLAPSE_SECONDS
+			collapse_left = _collapse_seconds()
 			_bank_progress(true)
 		else:
 			won = true
@@ -4154,9 +4606,12 @@ func _on_death(i: int) -> void:
 func _on_flip(i: int) -> void:
 	# Credited to the flipping exploit's owner; an environmental flip (-1) or an
 	# unset sentinel (-2) credits nobody and fires nobody's ON_FLIP.
-	var fs := _owner_slot(queue.flipper_exploit[i])
+	var flipper_gid := queue.flipper_exploit[i]
+	var fs := _owner_slot(flipper_gid)
 	if fs >= 0:
 		flips[fs] += 1
+		if flipper_gid >= 0 and flipper_gid < _exploit_flips.size():
+			_exploit_flips[flipper_gid] += 1
 		_fire_trigger_for(fs, Module.TriggerKind.ON_FLIP)
 	elif queue.flipper_exploit[i] == -1:
 		# An environmental flip charges the corruption zone the enemy stands
@@ -4230,7 +4685,7 @@ func _step9c_reapproach() -> void:
 		# boss the player cannot fight deliberately. Worms are a chain sampled
 		# off a head trail, so moving one segment tears the body apart.
 		var ti3 := enemies.type_index[i]
-		if _is_boss_type(ti3) or _is_miniboss(ti3):
+		if _is_boss_type(ti3) or _is_miniboss(ti3) or ti3 == _courier_index:
 			continue
 		if _worm_id[i] != 0 or _arriving[i] > 0.0:
 			continue
@@ -4332,7 +4787,11 @@ func _step9_recycle() -> void:
 ## disconnect never makes the remaining players' enemies softer.
 func _hp_mult() -> float:
 	return SpawnDirector.hp_mult(subnet, director.elapsed) \
-		* SpawnDirector.party_hp_mult(_players) * SpawnDirector.HP_ROWS
+		* SpawnDirector.party_hp_mult(_players) * SpawnDirector.HP_ROWS \
+		* SessionRules.security_hp_mult(security_level)
+
+func _collapse_seconds() -> float:
+	return SessionRules.security_collapse_seconds(security_level)
 
 func _refresh_thresholds() -> void:
 	var f := SpawnDirector.threshold_mult(subnet) * (0.75 if route_active == 2 else 1.0)
@@ -4371,7 +4830,8 @@ func _bank_slot(slot: int, with_salvage: bool) -> void:
 	var b: Dictionary = _banked[slot]
 	if slot == local_slot:
 		var ds := maxi(0, salvage - int(b[&"salvage"])) if with_salvage else 0
-		SaveGame.bank(ds, kills[slot] - int(b[&"kills"]),
+		var banked_ds := roundi(float(ds) * SessionRules.security_salvage_mult(security_level))
+		SaveGame.bank(banked_ds, kills[slot] - int(b[&"kills"]),
 			flips[slot] - int(b[&"flips"]))
 	if with_salvage:
 		b[&"salvage"] = maxi(int(b[&"salvage"]), salvage)
@@ -4393,7 +4853,7 @@ func _step2d_collapse(dt: float) -> void:
 	var threshold: int
 	if collapse_left > 0.0:
 		# Arena phase: the frontier walks in from the far side to the gate.
-		var frac := collapse_left / COLLAPSE_SECONDS
+		var frac := collapse_left / _collapse_seconds()
 		threshold = int(float(terrain.max_dist) * frac)
 		_corridor_collapse_ticks = 0
 	else:
@@ -4639,7 +5099,7 @@ func _advance_subnet() -> void:
 			_low_armed[s] = 1
 			player_iframe[s] = IFRAMES
 	director.reset()
-	director.rate_mult = float(_players) * (RouteTable.RATE[route_active] if route_active >= 0 else 1.0)
+	director.rate_mult = _compute_rate_mult()
 	_refresh_thresholds()
 	terrain = _make_subnet_terrain(subnet, route_active)
 	var error := terrain.validate_spawners(PLAYER_RADIUS)
@@ -4659,6 +5119,7 @@ func _advance_subnet() -> void:
 		player_render_pos[s] = player_pos[s]
 		player_vel[s] = Vector2.ZERO
 		inputs[s] = Vector2.ZERO
+	_populate_caches()
 	for field in _flow: field._ready = false
 	_refresh_live_cache()
 	emit_signal("stats_changed")
@@ -4687,6 +5148,8 @@ func _gain_xp(n: int, collector: int = -1) -> void:
 	var scale: int = XP_SCALE
 	if collector >= 0 and collector < _sheet.size():
 		scale += roundi((float(_sheet[collector].get(&"xp_gain", 1.0)) - 1.0) * float(XP_SCALE))
+	if turbo_mode:
+		scale += SessionRules.TURBO_XP_BONUS
 	var total: int = _xp_rem + n * scale
 	var whole: int = total / XP_SCALE
 	_xp_rem = total % XP_SCALE
@@ -4938,6 +5401,8 @@ func _apply_choice(slot: int, card: int, target: int, offer: int) -> void:
 				return
 			var fused_mod: Module = _recipes[ri].fused
 			lo.fuse(ex_i, fused_mod)
+			if slot == local_slot:
+				SaveGame.record_fusion(fused_mod.id)
 			_recompile(slot)
 			hitstop_ticks = maxi(hitstop_ticks, SessionRules.HITSTOP_TICKS)
 			feel.emit("fusion_complete")
@@ -5283,7 +5748,8 @@ func is_round_fusion_open() -> bool:
 		and bool(open.get("in_round", false))
 
 func time_left() -> float:
-	return maxf(0.0, SpawnDirector.SUBNET_SECONDS - director.elapsed)
+	var limit := SessionRules.TURBO_SUBNET_SECONDS if turbo_mode else SpawnDirector.SUBNET_SECONDS
+	return maxf(0.0, limit - director.elapsed)
 
 # --------------------------------------------------------------- rendering ---
 
@@ -5478,13 +5944,18 @@ func _update_renderers() -> void:
 		mm.set_instance_color(i, col)
 	mm = _mm_shard.multimesh
 	mm.visible_instance_count = shards.count
-	# Identity axes avoid rebuilding a rotation and scale for every shard.
-	# Cache packed arrays just as the enemy pass does above.
+	# Cache packed arrays just as the enemy pass does above. Tier-0 stays green,
+	# Tier-1 cyan (5 XP), Tier-2 gold (25 XP).
 	var sp := shards.prev_pos
 	var sc := shards.pos
+	var st := shards.type_index
 	for i in shards.count:
-		mm.set_instance_transform_2d(i, Transform2D(Vector2.RIGHT, Vector2.DOWN,
+		var tier := st[i]
+		var sh_scale := 1.0 if tier == 0 else (1.35 if tier == 1 else 1.75)
+		var sh_col := Color(0.45, 1.5, 0.95) if tier == 0 else (Color(0.35, 1.85, 2.2) if tier == 1 else Color(2.1, 1.65, 0.35))
+		mm.set_instance_transform_2d(i, Transform2D(Vector2(sh_scale, 0.0), Vector2(0.0, sh_scale),
 			to_iso(sp[i].lerp(sc[i], _alpha))))
+		mm.set_instance_color(i, sh_col)
 	mm = _mm_botnet.multimesh
 	mm.visible_instance_count = botnet.count
 	var bp := botnet.prev_pos
@@ -5635,7 +6106,7 @@ func _draw() -> void:
 	# The whole arena reddens once it starts coming apart, so the change of state
 	# is legible before the first tile actually goes.
 	if phase == Phase.CLEARED:
-		var heat := 1.0 - collapse_left / COLLAPSE_SECONDS
+		var heat := 1.0 - collapse_left / _collapse_seconds()
 		var ar := terrain.arena()
 		draw_colored_polygon(_ground_quad(ar.position, ar.end),
 			Color(1.0, 0.15, 0.12, 0.05 + 0.17 * heat))
@@ -5910,6 +6381,7 @@ func _draw() -> void:
 						Color(c.r, c.g, c.b, f * 0.6), 1.0)
 
 	_draw_boss_objectives()
+	_draw_caches(view, 0.75 + 0.25 * sin(Time.get_ticks_msec() * 0.006))
 
 	# Arrivals. Two phases: rings converging on the destination while glyph
 	# columns rain down the isometric vertical, then a shockwave expanding out
@@ -5991,8 +6463,9 @@ func _draw() -> void:
 		for nrow in feel.numbers:
 			var nf_a: float = clampf(nrow[3] / Feel.NUMBER_LIFE, 0.0, 1.0)
 			var nc: Color = nrow[2]
+			var nsize := 16 if String(nrow[1]).ends_with("!") else 13
 			draw_string(nf, to_iso(nrow[0]), nrow[1],
-				HORIZONTAL_ALIGNMENT_CENTER, -1, 13,
+				HORIZONTAL_ALIGNMENT_CENTER, -1, nsize,
 				Color(nc.r, nc.g, nc.b, nf_a))
 
 	# A compact interceptor: twin engine pods, a raised central hull, and a
@@ -6065,6 +6538,62 @@ func _draw_ring(centre: Vector2, radius: float, colour: Color, width: float) -> 
 		pts.append(to_iso(centre + Vector2(cos(a), sin(a)) * radius))
 	draw_polyline(pts, colour, width)
 
+func _draw_caches(view: Rect2, pulse: float) -> void:
+	var cull := view.grow(64.0)
+	var cn := mini(caches.cache_count, ArenaCaches.MAX_CACHES)
+	for i in cn:
+		if caches.cache_alive[i] == 0:
+			continue
+		var wp := caches.cache_pos[i]
+		if not cull.has_point(wp):
+			continue
+		var p := to_iso(wp)
+		var col := Color(0.35, 1.65, 1.25)
+		draw_rect(Rect2(p - Vector2(12, 16), Vector2(24, 22)), Color(0.025, 0.07, 0.08, 0.95))
+		draw_rect(Rect2(p - Vector2(12, 16), Vector2(24, 22)), col, false, 1.8)
+		draw_line(p + Vector2(-8, -10), p + Vector2(8, -10), Color(col, 0.75), 1.5)
+		draw_line(p + Vector2(-8, -4), p + Vector2(8, -4), Color(col, 0.75), 1.5)
+		var frac := clampf(caches.cache_hp[i] / maxf(caches.cache_max_hp[i], 1.0), 0.0, 1.0)
+		draw_rect(Rect2(p + Vector2(-13, -22), Vector2(26, 3)), Color(0.04, 0.1, 0.12))
+		draw_rect(Rect2(p + Vector2(-13, -22), Vector2(26.0 * frac, 3)), col)
+	var pn := mini(caches.pickup_count, ArenaCaches.MAX_PICKUPS)
+	for i in pn:
+		if caches.pickup_alive[i] == 0:
+			continue
+		var wp := caches.pickup_pos[i]
+		if not cull.has_point(wp):
+			continue
+		var p := to_iso(wp)
+		var col := Color(2.0, 1.65, 0.35)
+		match int(caches.pickup_kind[i]):
+			ArenaCaches.DropKind.REPAIR:
+				col = Color(0.35, 2.0, 0.75)
+			ArenaCaches.DropKind.MAGNET:
+				col = Color(0.75, 1.35, 2.2)
+			ArenaCaches.DropKind.EMP:
+				col = Color(0.35, 1.9, 2.2)
+			ArenaCaches.DropKind.SALVAGE:
+				col = Color(2.0, 1.65, 0.35)
+		_draw_ring(wp, 12.0 + 4.0 * pulse, Color(col, 0.65), 1.5)
+		var sz := 6.5 + 1.5 * pulse
+		draw_colored_polygon(PackedVector2Array([
+			p + Vector2(0, -sz), p + Vector2(sz, 0),
+			p + Vector2(0, sz), p + Vector2(-sz, 0)]), col)
+	var chn := mini(caches.chest_count, ArenaCaches.MAX_CHESTS)
+	for i in chn:
+		if caches.chest_alive[i] == 0:
+			continue
+		var wp := caches.chest_pos[i]
+		if not cull.has_point(wp):
+			continue
+		var p := to_iso(wp)
+		var gold := Color(2.1, 1.65, 0.35)
+		_draw_ring(wp, 22.0 + 6.0 * pulse, Color(gold, 0.85), 2.2)
+		draw_rect(Rect2(p - Vector2(14, 14), Vector2(28, 20)), Color(0.12, 0.09, 0.02, 0.95))
+		draw_rect(Rect2(p - Vector2(14, 14), Vector2(28, 20)), gold, false, 2.2)
+		draw_line(p + Vector2(-14, -5), p + Vector2(14, -5), gold, 1.8)
+		draw_rect(Rect2(p - Vector2(3, 8), Vector2(6, 7)), gold)
+
 # ========================================================== state manifest ===
 #
 # ONE declaration of what the simulation IS, with explicit consumers. Every
@@ -6105,7 +6634,7 @@ const MANIFEST_FILES := {
 	"rng_card0": "run", "rng_card1": "run", "rng_card2": "run", "rng_card3": "run",
 	"enemies": "population", "projectiles": "population", "shards": "population",
 	"botnet": "population", "hostiles": "population",
-	"terrain": "terrain", "blocks": "blocks", "offers": "offer_manager",
+	"terrain": "terrain", "blocks": "blocks", "caches": "caches", "offers": "offer_manager",
 	"director": "director", "director_rng": "director",
 	"flow0": "flow_field", "flow1": "flow_field", "flow2": "flow_field",
 	"flow3": "flow_field", "lockstep": "lockstep",
@@ -6171,9 +6700,9 @@ func _build_manifest() -> void:
 	for prop in ["tick", "level", "xp", "_xp_rem", "xp_needed", "pending_levels",
 			"paused", "hitstop_ticks", "phase", "won", "subnet", "salvage",
 			"_spawned_before", "collapse_left", "_corridor_collapse_ticks",
-			"_steer_phase", "_cycle_cursor"]:
+			"_steer_phase", "_cycle_cursor", "_magnet_slot", "_magnet_timer"]:
 		f.append(["run", prop, SH, "", []])
-	# --- terrain, blocks, director, flow fields, streams ----------------------
+	# --- terrain, blocks, caches, director, flow fields, streams ---------------
 	f.append(["terrain", "current", SH, "", []])
 	f.append(["terrain", "room_unlocked", SH, "", []])
 	f.append(["terrain", "_collapse_idx", SH, "", []])
@@ -6182,7 +6711,12 @@ func _build_manifest() -> void:
 		f.append(["terrain", prop, SH | VARLEN, "", []])
 	for prop in ["alive", "pos", "progress", "elapsed", "next_at"]:
 		f.append(["blocks", prop, SH, "", []])
-	for prop in ["elapsed", "spawned", "dropped", "boss_spawned", "miniboss_fired", "rate_mult"]:
+	f.append(["caches", "@caches", SH, "", [
+		"cache_pos", "cache_hp", "cache_max_hp", "cache_alive", "cache_drop", "cache_count",
+		"pickup_pos", "pickup_kind", "pickup_life", "pickup_alive", "pickup_count",
+		"chest_pos", "chest_subnet", "chest_alive", "chest_count"]])
+	for prop in ["elapsed", "spawned", "dropped", "boss_spawned", "ring_done",
+			"stampede_done", "courier_done", "miniboss_fired", "rate_mult"]:
 		f.append(["director", prop, SH, "", []])
 	f.append(["director", "@milli", SH | VARLEN, "", ["_milli"]])
 	f.append(["director_rng", "state", SH, "", ["rng"]])
@@ -6209,7 +6743,14 @@ func _build_manifest() -> void:
 			"enemies": "container; its fields are listed by population key",
 			"projectiles": "container", "shards": "container", "botnet": "container",
 			"hostiles": "container", "grid": "container; rebuilt before first read",
-			"terrain": "container", "blocks": "container", "offers": "state carried by OfferManager in STATE_FIELDS", "queue": "container",
+			"terrain": "container", "blocks": "container", "caches": "container; its fields are carried by @caches",
+			"offers": "state carried by OfferManager in STATE_FIELDS", "queue": "container",
+			"turbo_mode": "immutable descriptor configuration",
+			"security_level": "immutable descriptor configuration",
+			"_exploit_dmg": "presentation-only end-screen telemetry",
+			"_exploit_kills": "presentation-only end-screen telemetry",
+			"_exploit_flips": "presentation-only end-screen telemetry",
+			"_courier_index": "constant",
 			"director": "container", "lockstep": "container",
 			"_flow": "container; each field is listed under flowN",
 			"_enemy_target": "scratch: decided in _behave before any read each tick",
@@ -6298,6 +6839,7 @@ func _build_manifest() -> void:
 			"just_voided": "filled and drained within one tick",
 		},
 		"blocks": {},
+		"caches": {},
 		"offer_manager": {},
 		"director": {"waves": "constant"},
 		"flow_field": {"_queue": "scratch"},
@@ -6343,6 +6885,7 @@ func _manifest_object(key: String) -> Variant:
 		"hostiles": return hostiles
 		"terrain": return terrain
 		"blocks": return blocks
+		"caches": return caches
 		"offers": return offers
 		"director": return director
 		"director_rng": return director.rng
@@ -6409,6 +6952,8 @@ func _derived_get(key: String, prop: String) -> Variant:
 			return [codes, ranks, fused]
 		"@offers":
 			return offers.encode_rows()
+		"@caches":
+			return caches.to_dict()
 		"@banked":
 			var n := SessionRules.MAX_PLAYERS
 			var bs := PackedInt32Array(); bs.resize(n)
@@ -6477,6 +7022,8 @@ func _derived_set(key: String, prop: String, v) -> void:
 				lo.exploits = exploits.slice(0, last + 1)
 		"@offers":
 			offers.decode_rows(v)
+		"@caches":
+			caches.from_dict(v)
 		"@banked":
 			for s in SessionRules.MAX_PLAYERS:
 				_banked[s] = {&"salvage": v[0][s], &"kills": v[1][s], &"flips": v[2][s]}
@@ -6505,6 +7052,8 @@ func _derived_valid(prop: String, v) -> bool:
 		return typeof(v) == typeof(cur) and (prop == "@milli" or v.size() <= 2)
 	if prop == "@ring":
 		return typeof(v) == TYPE_DICTIONARY
+	if prop == "@caches":
+		return typeof(v) == TYPE_DICTIONARY and ArenaCaches.validate_state(v)
 	if typeof(v) != TYPE_ARRAY or v.size() != cur.size():
 		return false
 	for k in v.size():
@@ -6764,6 +7313,10 @@ func _valid_value(key: String, prop: String, v) -> bool:
 				for b in v:
 					if b > 1:
 						return false
+			"_magnet_slot":
+				return typeof(v) == TYPE_INT and v >= -1 and v < SessionRules.MAX_PLAYERS
+			"_magnet_timer":
+				return is_finite(v) and v >= 0.0 and v <= 10.0
 	if key == "offers":
 		match prop:
 			"seq":
@@ -6799,7 +7352,8 @@ func _valid_value(key: String, prop: String, v) -> bool:
 						seen[code] = true
 		return true
 	if key == "director" and prop == "rate_mult":
-		return is_finite(v) and v >= 0.85 and v <= SessionRules.MAX_PLAYERS * 1.25
+		var max_rate := SessionRules.MAX_PLAYERS * 1.25 * SessionRules.TURBO_RATE_MULT * SessionRules.security_rate_mult(SessionRules.MAX_SECURITY) + 0.01
+		return is_finite(v) and v >= 0.85 and v <= max_rate
 	if key == "terrain":
 		match prop:
 			"current":
@@ -7369,14 +7923,14 @@ func _spawn_boss(ring_slot: int = 0) -> void:
 		_worm_regens_left = WORM_REGEN_BUDGET
 		_worm_regen_timer = WORM_REGEN_INTERVAL
 	else:
-		var hp: float = t.integrity * _hp_mult()
+		var hp: float = t.integrity * _hp_mult() * SessionRules.security_boss_hp_mult(security_level)
 		var i := enemies.spawn(at, Vector2.ZERO, hp, 48.0, _boss_row)
 		_spawn_enemy_state(i, hp, t.behaviour)
 		_arriving[i] = ARRIVAL_TOTAL
 	_boss_sound(0)
 
 func _spawn_boss_segment(id: int, segment: int, at: Vector2, arrival: bool) -> int:
-	var hp := (WORM_HEAD_INTEGRITY_BASE if segment == 0 else WORM_SEGMENT_INTEGRITY_BASE) * _hp_mult()
+	var hp := (WORM_HEAD_INTEGRITY_BASE if segment == 0 else WORM_SEGMENT_INTEGRITY_BASE) * _hp_mult() * SessionRules.security_boss_hp_mult(security_level)
 	var i := enemies.spawn(at, Vector2.ZERO, hp, 36.0 if segment == 0 else 22.0, _boss_row)
 	if i < 0: return -1
 	_spawn_enemy_state(i, hp)

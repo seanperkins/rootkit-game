@@ -320,11 +320,21 @@ var _cap_ticks := 0.0
 ## (156.4 -> 146.2) and kills/tick settle at 0.234 across the 30000-tick span
 ## (subnet 2 at 96.9s, normalised p95 6.051 ms). Keep the 11 ms budget, bands,
 ## and completed-transfer check unchanged.
+## Re-pinned 2026-12-03 for Milestones 3–5 integration (8% baseline crits at
+## 1.75x damage, Exposed Corruption +25% damage, slowed-kill Shatter AoE,
+## ArenaCaches EMP/Magnet/Repair pickups, Miniboss/Courier Loot Chest jackpots,
+## and Wave Theatre Ring/Stampede/Courier set-pieces). Higher per-hit lethality
+## and AoE shatters kill enemies in fewer hits, moving kills/tick UP (+4.3%,
+## 0.234 -> 0.244) while lowering hits/tick (1.76 -> 1.29) and thinning live
+## concurrent enemies (146.2 -> 134.6) across the same 30000-tick campaign span
+## (subnet 2 at 96.2s, pending vote false, 0 dropped events, normalised p95
+## 6.047 ms). Keep the 11 ms reference budget, tolerance bands, and
+## completed-transfer check unchanged.
 const BASELINE_OUTCOME := "timeout"
 const BASELINE_END_TICK := 30000
-const BASELINE_MEAN_ENEMIES := 146.2
-const BASELINE_MEAN_HITS := 1.76
-const BASELINE_KILLS_PER_TICK := 0.234
+const BASELINE_MEAN_ENEMIES := 134.6
+const BASELINE_MEAN_HITS := 1.29
+const BASELINE_KILLS_PER_TICK := 0.244
 
 
 func _initialize() -> void:

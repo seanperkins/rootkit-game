@@ -22,6 +22,7 @@ const FILES := {
 	"population": "res://scripts/combat/population.gd",
 	"terrain": "res://scripts/run/terrain.gd",
 	"blocks": "res://scripts/run/blocks.gd",
+	"caches": "res://scripts/run/caches.gd",
 	"offer_manager": "res://scripts/run/offer_manager.gd",
 	"director": "res://scripts/run/spawn_director.gd",
 	"flow_field": "res://scripts/core/flow_field.gd",
@@ -162,10 +163,16 @@ func _make_busy(r: Node2D) -> void:
 	if r.enemies.count >= 3:
 		r._relocate_enemy(1, r.enemies.count - 1)
 		r.enemies.despawn(1)
-	# A held block.
+	# A held block and active cache/pickup/chest/magnet state.
 	r.blocks.alive = true
 	r.blocks.pos = r.player_pos[0] + Vector2(40.0, 0.0)
 	r.blocks.progress = 2.5
+	r.caches.damage_cache(0, 10.0)
+	r.caches.spawn_pickup(r.player_pos[0] + Vector2(180.0, 0.0), ArenaCaches.DropKind.EMP)
+	r.caches.spawn_chest(r.player_pos[0] + Vector2(220.0, 0.0), r.subnet)
+	r._magnet_slot = 0
+	r._magnet_timer = 1.5
+	r.director.ring_done = true
 	# An open offer with another queued behind it.
 	r._offer_cards(0)
 	r._offer_cards(0, r.CardMode.RANK_ONLY)
@@ -214,6 +221,9 @@ func a_busy_run_round_trips() -> void:
 	_check("the build recompiled to the same exploits",
 		b._slot_exploits(0), a._slot_exploits(0))
 	_check("the held block is held", b.blocks.progress, a.blocks.progress)
+	_check("caches state round-tripped", b.caches.to_dict(), a.caches.to_dict())
+	_check("magnet state round-tripped", [b._magnet_slot, b._magnet_timer], [a._magnet_slot, a._magnet_timer])
+	_check("director event flags round-tripped", b.director.ring_done, a.director.ring_done)
 	_check("worm trails came through", b._worm_trail.size(), a._worm_trail.size())
 	# Now both run 600 ticks on identical records and never diverge.
 	var diverged_at := -1
