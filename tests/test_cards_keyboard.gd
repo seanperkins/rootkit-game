@@ -22,6 +22,11 @@ const CASES := [
 	"the_fusion_screen_takes_the_keyboard",
 	"escape_declines_a_fusion",
 	"a_stick_sweep_moves_one_card",
+	"rarity_borders_and_overflow_preview",
+	"inline_recipe_badges_and_row_tags",
+	"reroll_and_banish_navigation_and_paused_refresh",
+	"fusion_decline_label_survives_highlight_and_resets",
+	"recipe_panel_rank3_and_single_row_ready",
 ]
 
 func _initialize() -> void:
@@ -38,6 +43,11 @@ func _initialize() -> void:
 	await the_fusion_screen_takes_the_keyboard()
 	await escape_declines_a_fusion()
 	await a_stick_sweep_moves_one_card()
+	await rarity_borders_and_overflow_preview()
+	await inline_recipe_badges_and_row_tags()
+	await reroll_and_banish_navigation_and_paused_refresh()
+	await fusion_decline_label_survives_highlight_and_resets()
+	await recipe_panel_rank3_and_single_row_ready()
 	print("")
 	for c in CASES:
 		if not finished.has(c):
@@ -279,10 +289,10 @@ func down_past_the_last_row_reaches_decline() -> void:
 	var before := _snapshot(r)
 
 	var guard := 0
-	while not ("decline" in _label(ui)) and guard < 12:
+	while not ("decline" in _label(ui).to_lower()) and guard < 12:
 		_key(ui, KEY_DOWN)
 		guard += 1
-	_check("decline is reachable by pressing down", "decline" in _label(ui), true)
+	_check("decline is reachable by pressing down", "decline" in _label(ui).to_lower(), true)
 
 	_key(ui, KEY_ENTER)
 	_check("and entering it pays the decline salvage",
@@ -447,3 +457,330 @@ func a_stick_sweep_moves_one_card() -> void:
 	r.free()
 	await process_frame
 	finished["a_stick_sweep_moves_one_card"] = true
+
+func _card_texts(card: Node) -> String:
+	var parts: Array[String] = []
+	for c in card.get_children():
+		if c is Label:
+			parts.append((c as Label).text)
+		elif c is RichTextLabel:
+			parts.append((c as RichTextLabel).text)
+		elif c is Button:
+			parts.append((c as Button).text)
+		parts.append(_card_texts(c))
+	return "\n".join(parts)
+
+func _card_border(ui: CanvasLayer, ci: int) -> StyleBoxFlat:
+	return (ui._cards[ci] as PanelContainer).get_theme_stylebox("panel") as StyleBoxFlat
+
+func rarity_borders_and_overflow_preview() -> void:
+	var r := await _fresh_run()
+	var ui := _ui(r)
+	var mods := ModuleTable.by_id()
+	var lo: Loadout = r.loadouts[r.local_slot]
+	lo.exploits[0].vector.rank = 4
+	r._recompile()
+
+	var m0: Module = mods[&"interval"]
+	var m1: Module = mods[&"broadcast"]
+	var m2: Module = mods[&"packet"]
+	r.paused = true
+	# Card 0 uses 2-element compatibility entry (defaults rarity = STANDARD).
+	ui._on_cards([
+		[m0, lo.legal_targets(m0)],
+		[m1, lo.legal_targets(m1), OfferManager.Rarity.RARE],
+		[m2, lo.legal_targets(m2), OfferManager.Rarity.EPIC],
+	])
+	await process_frame
+
+	_check("RARE card carries OVERCLOCKED badge",
+		"[OVERCLOCKED +2]" in _card_texts(ui._cards[1]), true)
+	_check("EPIC card carries ZERO-DAY badge",
+		"[ZERO-DAY +3]" in _card_texts(ui._cards[2]), true)
+
+	# Initial highlight is on card 0 (STANDARD): cards 1 & 2 keep cyan & gold hues unlit.
+	var sb0 := _card_border(ui, 0)
+	var sb1 := _card_border(ui, 1)
+	var sb2 := _card_border(ui, 2)
+	_check("lit STANDARD card uses FG border width 2",
+		sb0.border_color == ui.FG and sb0.border_width_left == 2, true)
+	_check("unlit RARE card retains cyan hue (not DIM)",
+		sb1.border_color != ui.DIM and sb1.border_color.b > sb1.border_color.r and sb1.border_width_left == 1, true)
+	_check("unlit EPIC card retains gold hue (not DIM)",
+		sb2.border_color != ui.DIM and sb2.border_color.r > sb2.border_color.b and sb2.border_width_left == 1, true)
+
+	# Move to card 1 (RARE) -> bright cyan width 2; card 2 stays gold.
+	_key(ui, KEY_RIGHT)
+	sb1 = _card_border(ui, 1)
+	sb2 = _card_border(ui, 2)
+	_check("lit RARE card brightens to cyan width 2",
+		sb1.border_color.is_equal_approx(Color(0.35, 1.45, 1.8)) and sb1.border_width_left == 2, true)
+	_check("unlit EPIC card keeps gold hue after highlight move",
+		sb2.border_color.r > sb2.border_color.b and sb2.border_width_left == 1, true)
+
+	# Move to card 2 (EPIC) -> bright gold width 2; preview reports +40 overflow salvage (rank 4 + 3 -> 5, overflow 2).
+	_key(ui, KEY_RIGHT)
+	sb1 = _card_border(ui, 1)
+	sb2 = _card_border(ui, 2)
+	_check("lit EPIC card brightens to gold width 2",
+		sb2.border_color.is_equal_approx(Color(1.8, 1.45, 0.35)) and sb2.border_width_left == 2, true)
+	_check("unlit RARE card keeps cyan hue after highlight leaves",
+		sb1.border_color.b > sb1.border_color.r and sb1.border_width_left == 1, true)
+	var p2: RichTextLabel = ui._preview_labels[2]
+	_check("EPIC rank-4 overflow preview names +40 salvage",
+		"Overflow: +40 salvage" in p2.text, true)
+
+	# Moving onto the bottom strip preserves rarity borders too.
+	var guard := 0
+	while ui.highlighted() != ui.decline_button() and guard < 12:
+		_key(ui, KEY_DOWN)
+		guard += 1
+	_check("RARE card stays cyan when bottom strip is highlighted",
+		_card_border(ui, 1).border_color.b > _card_border(ui, 1).border_color.r, true)
+	_check("EPIC card stays gold when bottom strip is highlighted",
+		_card_border(ui, 2).border_color.r > _card_border(ui, 2).border_color.b, true)
+	r.free()
+	await process_frame
+	finished["rarity_borders_and_overflow_preview"] = true
+
+func inline_recipe_badges_and_row_tags() -> void:
+	var r := await _fresh_run()
+	var ui := _ui(r)
+	var mods := ModuleTable.by_id()
+	var lo: Loadout = r.loadouts[r.local_slot]
+
+	# Single-target badge (targets.size() == 1 -> no [ROW N] tag).
+	var row0 := _row(r, &"packet", &"interval", &"fork_bomb")
+	row0.vector.rank = 2
+	row0.trigger.rank = 3
+	row0.payloads[0].rank = 3
+	lo.exploits = [row0]
+	r._recompile()
+	ui._on_cards([
+		[mods[&"packet"], lo.legal_targets(mods[&"packet"]), OfferManager.Rarity.STANDARD],
+	])
+	var t_single := _card_texts(ui._cards[0])
+	_check("single-target ready badge names fused weapon without [ROW N]",
+		"FUSION READY: frag_packet()" in t_single and not ("[ROW" in t_single), true)
+
+	# Multi-target badges (targets.size() > 1 -> includes 1-based [ROW N]).
+	var ex0 := Exploit.new()
+	ex0.place(mods[&"broadcast"])
+	var ex1 := Exploit.new()
+	ex1.vector = EquippedModule.new(mods[&"packet"], 3)
+	ex1.trigger = EquippedModule.new(mods[&"interval"], 3)
+	var ex2 := Exploit.new()
+	ex2.place(mods[&"chain"])
+	lo.exploits = [ex0, ex1, ex2]
+	r._recompile()
+	ui._on_cards([
+		[mods[&"fork_bomb"], lo.legal_targets(mods[&"fork_bomb"]), OfferManager.Rarity.EPIC],
+		[mods[&"fork_bomb"], lo.legal_targets(mods[&"fork_bomb"]), OfferManager.Rarity.STANDARD],
+		[mods[&"on_hit"], lo.legal_targets(mods[&"on_hit"]), OfferManager.Rarity.STANDARD],
+	])
+	_check("multi-target EPIC ready badge includes [ROW 2]",
+		"FUSION READY [ROW 2]: frag_packet()" in _card_texts(ui._cards[0]), true)
+	_check("multi-target completes badge includes [ROW 2]",
+		"COMPLETES [ROW 2]: frag_packet()" in _card_texts(ui._cards[1]), true)
+	_check("multi-target progress badge includes [ROW 3]",
+		"RECIPE 2/3 [ROW 3] -> arp_storm()" in _card_texts(ui._cards[2]), true)
+	r.free()
+	await process_frame
+	finished["inline_recipe_badges_and_row_tags"] = true
+
+func reroll_and_banish_navigation_and_paused_refresh() -> void:
+	var r := await _fresh_run()
+	var ui := _offer(r)
+	await process_frame
+	var ls: int = r.local_slot
+
+	# Initial free reroll & banish labels.
+	var rr: Button = ui.reroll_button()
+	_check("reroll starts showing free charges", "Reroll (2 free)" in rr.text, true)
+	_check("reroll starts enabled", rr.disabled, false)
+	var bbtns: Array = ui.banish_buttons()
+	_check("every regular card gets a Banish button",
+		bbtns.size() == 3 and bbtns[0] != null and bbtns[1] != null and bbtns[2] != null, true)
+	_check("Banish button shows remaining charges", "Banish (2)" in (bbtns[0] as Button).text, true)
+
+	# Walk DOWN to card 0's Banish button and activate it via keyboard.
+	var before_code: int = int(r.offers.open[ls]["contents"][0])
+	var guard := 0
+	while not ("Banish" in _label(ui)) and guard < 12:
+		_key(ui, KEY_DOWN)
+		guard += 1
+	_check("down reaches card Banish button", "Banish" in _label(ui), true)
+	_key(ui, KEY_ENTER)
+	_check("banishing decrements banishes_left", r.offers.banishes_left[ls], 1)
+	_check("banished code recorded", r.offers.is_banished(ls, before_code), true)
+	_check("offer remains open with updated Banish (1) label",
+		r.paused and "Banish (1)" in (ui.banish_buttons()[0] as Button).text, true)
+
+	# Walk DOWN onto bottom strip -> Reroll -> RIGHT -> Decline -> LEFT -> Reroll.
+	guard = 0
+	while ui.highlighted() != ui.reroll_button() and guard < 12:
+		_key(ui, KEY_DOWN)
+		guard += 1
+	_check("down past Banish lands on Reroll", ui.highlighted(), ui.reroll_button())
+	_key(ui, KEY_RIGHT)
+	_check("right on bottom strip moves to Decline", ui.highlighted(), ui.decline_button())
+	_key(ui, KEY_LEFT)
+	_check("left on bottom strip returns to Reroll", ui.highlighted(), ui.reroll_button())
+
+	# Mouse hover parity on bottom strip and Banish.
+	ui.decline_button().mouse_entered.emit()
+	_check("mouse hover moves highlight to Decline", ui.highlighted(), ui.decline_button())
+	(ui.banish_buttons()[1] as Button).mouse_entered.emit()
+	_check("mouse hover moves highlight to card Banish", ui.highlighted(), ui.banish_buttons()[1])
+	ui.reroll_button().mouse_entered.emit()
+	_check("mouse hover moves highlight to Reroll", ui.highlighted(), ui.reroll_button())
+
+	# Spend both free rerolls -> switches to paid salvage label.
+	_key(ui, KEY_ENTER)
+	_check("first free reroll leaves 1 free", "Reroll (1 free)" in ui.reroll_button().text, true)
+	ui.reroll_button().mouse_entered.emit()
+	_key(ui, KEY_ENTER)
+	_check("exhausted free rerolls show 15 salvage cost",
+		"Reroll (15 salvage)" in ui.reroll_button().text, true)
+
+	# Live paused affordability refresh against spendable_salvage() (total minus banked watermark).
+	_check("run is still paused while overlay is visible", r.paused and ui._overlay.visible, true)
+	r.salvage = 20
+	r._banked[ls][&"salvage"] = 10
+	ui._process(1.0 / 60.0)
+	_check("reroll disabled while spendable_salvage (10) < cost (15)",
+		ui.reroll_button().disabled, true)
+	r.salvage = 25
+	ui._process(1.0 / 60.0)
+	_check("reroll re-enables while paused when spendable_salvage reaches 15",
+		ui.reroll_button().disabled, false)
+
+	# Held fused card gets Banish; salvage card (-1) does not.
+	var rec = RecipeTable.all()[0]
+	var ex_f := Exploit.new()
+	ex_f.vector = EquippedModule.new(rec.fused, 1)
+	r.loadouts[ls].exploits = [ex_f]
+	r._recompile()
+	var fused_code: int = OfferManager.FUSED_BASE
+	r.offers.open[ls] = OfferManager.make_row(
+		OfferManager.OfferKind.LEVEL,
+		PackedInt32Array([fused_code, OfferManager.SALVAGE_CODE, OfferManager.SALVAGE_CODE]),
+		PackedInt32Array([0, 0, 0]),
+		false)
+	r.offers.open[ls]["seq"] = r.offers.allocate_seq(ls)
+	r._emit_local_offer()
+	_check("held fused card gets Banish button", ui.banish_buttons()[0] != null, true)
+	_check("salvage card (-1) has no Banish button", ui.banish_buttons()[1] == null, true)
+
+	# Zero banishes disables Banish button and keeps it out of highlight cycle.
+	r.offers.banishes_left[ls] = 0
+	ui._process(1.0 / 60.0)
+	_check("Banish button disables at 0 charges", (ui.banish_buttons()[0] as Button).disabled, true)
+	for k in 12:
+		_key(ui, KEY_DOWN)
+		if ui.highlighted() == ui.banish_buttons()[0]:
+			_check("disabled Banish is never highlighted", false, true)
+			break
+	r.free()
+	await process_frame
+	finished["reroll_and_banish_navigation_and_paused_refresh"] = true
+
+func fusion_decline_label_survives_highlight_and_resets() -> void:
+	var r := await _fresh_run()
+	var ui := _ui(r)
+	var ls: int = r.local_slot
+	var row0 := _row(r, &"packet", &"interval", &"fork_bomb")
+	for em in row0.equipped():
+		em.rank = Exploit.FUSION_MIN_RANK
+	r.loadouts[ls].exploits = [row0]
+	r._recompile()
+
+	# Level-round fusion -> "Draft cards" base metadata survives highlight moves.
+	r.pending_levels += 1
+	r._open_round()
+	await process_frame
+	_check("level-round fusion is open", r.is_round_fusion_open(), true)
+	_check("level-round fusion decline says Draft cards",
+		"Draft cards" in ui.decline_button().text, true)
+	_check("level-round fusion decline base metadata says Draft cards",
+		"Draft cards" in String(ui.decline_button().get_meta("base", "")), true)
+	_key(ui, KEY_DOWN)
+	_check("highlighting decline keeps Draft cards label",
+		ui.decline_button().text, ">Draft cards")
+	_key(ui, KEY_UP)
+	_check("unhighlighting decline keeps Draft cards label",
+		ui.decline_button().text, " Draft cards")
+
+	# Declining converts in-place into normal card draft -> resets base metadata.
+	_key(ui, KEY_ESCAPE)
+	await process_frame
+	_check("normal card draft resets decline text",
+		"Decline (+25 salvage)" in ui.decline_button().text, true)
+	_check("normal card draft resets decline base metadata",
+		"Decline (+25 salvage)" in String(ui.decline_button().get_meta("base", "")), true)
+	ui.decline_button().mouse_entered.emit()
+	_check("highlighting normal draft decline keeps Decline (+25 salvage)",
+		ui.decline_button().text, ">Decline (+25 salvage)")
+
+	# Close draft, then open a Blocks fusion (in_round == false) -> Decline (+25 salvage).
+	_key(ui, KEY_ESCAPE)
+	await process_frame
+	r._block_payout(ls)
+	await process_frame
+	_check("block fusion is not a round fusion", r.is_round_fusion_open(), false)
+	_check("block fusion decline says Decline (+25 salvage)",
+		"Decline (+25 salvage)" in ui.decline_button().text, true)
+	_key(ui, KEY_DOWN)
+	_check("highlighting block fusion decline keeps Decline (+25 salvage)",
+		ui.decline_button().text, ">Decline (+25 salvage)")
+	r.free()
+	await process_frame
+	finished["fusion_decline_label_survives_highlight_and_resets"] = true
+
+func recipe_panel_rank3_and_single_row_ready() -> void:
+	var r := await _fresh_run()
+	var ui := _ui(r)
+	var ls: int = r.local_slot
+	var mods := ModuleTable.by_id()
+	var lo: Loadout = r.loadouts[ls]
+
+	# Split-row rank-3 triple: marks [x][x][x] but MUST NOT show [READY].
+	var e0 := Exploit.new(); e0.vector = EquippedModule.new(mods[&"packet"], Exploit.FUSION_MIN_RANK)
+	var e1 := Exploit.new(); e1.trigger = EquippedModule.new(mods[&"interval"], Exploit.FUSION_MIN_RANK)
+	var e2 := Exploit.new(); e2.payloads[0] = EquippedModule.new(mods[&"fork_bomb"], Exploit.FUSION_MIN_RANK)
+	lo.exploits = [e0, e1, e2]
+	r._recompile()
+	var split_line := ""
+	for line in ui.recipe_lines():
+		if line.contains("frag_packet"):
+			split_line = line
+	_check("split-row rank-3 triple marks 3 constituents [x]", split_line.count("[x]"), 3)
+	_check("split-row rank-3 triple never shows [READY]", "[READY]" in split_line, false)
+
+	# Single-row rank-2 triple: marks [-][-][-] and no [READY].
+	var assembled := _row(r, &"packet", &"interval", &"fork_bomb")
+	for em in assembled.equipped():
+		em.rank = Exploit.FUSION_MIN_RANK - 1
+	lo.exploits = [assembled]
+	r._recompile()
+	var rank2_line := ""
+	for line in ui.recipe_lines():
+		if line.contains("frag_packet"):
+			rank2_line = line
+	_check("single-row rank-2 triple marks 0 [x] and 3 [-]",
+		rank2_line.count("[x]") == 0 and rank2_line.count("[-]") == 3, true)
+	_check("single-row rank-2 triple does not show [READY]", "[READY]" in rank2_line, false)
+
+	# Single-row rank-3 triple: marks [x][x][x] AND shows [READY].
+	for em in assembled.equipped():
+		em.rank = Exploit.FUSION_MIN_RANK
+	r._recompile()
+	var ready_line := ""
+	for line in ui.recipe_lines():
+		if line.contains("frag_packet"):
+			ready_line = line
+	_check("single-row rank-3 triple marks 3 [x]", ready_line.count("[x]"), 3)
+	_check("single-row rank-3 triple shows [READY]", "[READY]" in ready_line, true)
+	r.free()
+	await process_frame
+	finished["recipe_panel_rank3_and_single_row_ready"] = true

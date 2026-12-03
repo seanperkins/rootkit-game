@@ -16,7 +16,8 @@ const CASES := ["the_blocks_exist_and_populate", "integrity_warns_proportionally
 	"the_stall_is_attributed", "settings_from_pause_cover_the_viewport",
 	"abandon_from_the_pause_menu_ends_a_solo_run",
 	"the_version_tag_lights_up_when_an_update_is_pending",
-	"full_build_and_recovery_fit_the_viewport"]
+	"full_build_and_recovery_fit_the_viewport",
+	"fusion_compiled_shows_brief_alert_banner"]
 
 func _initialize() -> void:
 	print("ROOTKIT — hud\n")
@@ -33,6 +34,7 @@ func _initialize() -> void:
 	await abandon_from_the_pause_menu_ends_a_solo_run()
 	await the_version_tag_lights_up_when_an_update_is_pending()
 	await full_build_and_recovery_fit_the_viewport()
+	await fusion_compiled_shows_brief_alert_banner()
 	print("")
 	for c in CASES:
 		if not finished.has(c):
@@ -332,3 +334,18 @@ func full_build_and_recovery_fit_the_viewport() -> void:
 	r.free()
 	await process_frame
 	finished["full_build_and_recovery_fit_the_viewport"] = true
+
+func fusion_compiled_shows_brief_alert_banner() -> void:
+	var r := await _fresh_run()
+	r.set_physics_process(false)
+	var ui := _ui(r)
+	r.emit_signal("fusion_compiled", "frag_packet()")
+	var alert: Label = ui._hud.get_node("Alert")
+	_check("fusion_compiled sets Alert banner text",
+		alert.text, "FUSION COMPILED: frag_packet()")
+	_check("fusion_compiled lights HUD chrome alert", ui._chrome.alert, true)
+	ui._process(ui.FUSION_ALERT_SECONDS + 0.1)
+	_check("fusion alert clears after its display window", alert.text, "")
+	r.free()
+	await process_frame
+	finished["fusion_compiled_shows_brief_alert_banner"] = true

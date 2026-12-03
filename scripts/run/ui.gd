@@ -3,6 +3,13 @@ extends CanvasLayer
 const FG := Color(0.78, 0.95, 0.89)
 const DIM := Color(0.70, 0.84, 0.86)
 const WARN := Color(1.0, 0.45, 0.42)
+const RARITY_RARE_COLOR := Color(0.35, 1.45, 1.8)
+const RARITY_EPIC_COLOR := Color(1.8, 1.45, 0.35)
+const BADGE_CYAN := Color(0.35, 0.95, 1.0)
+const BADGE_MUTED_CYAN := Color(0.45, 0.78, 0.85)
+const DECLINE_BASE := " Decline (+25 salvage)"
+const DRAFT_CARDS_BASE := " Draft cards"
+const FUSION_ALERT_SECONDS := 2.8
 
 ## Polled from the Updater autoload each _refresh, when it exists. A
 ## SceneTree-based suite has none, so a driver sets this directly instead —
@@ -28,11 +35,19 @@ var _last_clock_warn := -1
 var _last_fps_warn := -1
 var _last_tally_text := ""
 var _last_chrome_alert := false
+var _last_alert_gold := false
+var _fusion_alert_text := ""
+var _fusion_alert_left := 0.0
 var _overlay: Control
 ## The card PanelContainers, so the SELECTED one can be lit. The card is the
 ## module; the row inside it is only where that module goes, so highlighting a
 ## row alone loses track of what is being placed.
 var _cards: Array = []
+## Base rarity border color per card (`DIM` for STANDARD, cyan for RARE, gold
+## for EPIC) so `_apply_highlight()` preserves rarity hue across cursor moves.
+var _card_borders: Array[Color] = []
+## Per-card Banish footer button (Button or null for non-banishable cards).
+var _banish_buttons: Array = []
 ## The keyboard's view of the overlay: one entry per card, holding only the
 ## buttons that can actually be pressed. Indexing enabled-only rows is what
 ## makes Enter always do something — the highlight can never come to rest on a
@@ -44,10 +59,12 @@ var _nav: Array = []
 ## draw frame would be the same arithmetic sixty times a second.
 var _previews: Array = []
 var _preview_labels: Array = []
+var _reroll: Button
 var _decline: Button
-## Which card, which of its enabled rows, or the decline button underneath them.
+## Which card, which of its enabled rows, or which button on the bottom strip.
 var _col := 0
 var _row := 0
+var _bottom_idx := 0
 
 ## Card navigation is edge-triggered for the analog stick: a sweep past the
 ## deadzone arrives as several InputEventJoypadMotion events, every one of
@@ -69,6 +86,7 @@ func bind(r: Node2D) -> void:
 	_build()
 	run.level_up_offered.connect(_on_cards)
 	run.fusion_offered.connect(_on_fusion)
+	run.fusion_compiled.connect(_on_fusion_compiled)
 	run.route_offered.connect(_on_route)
 	run.offer_waiting.connect(_on_waiting)
 	run.run_ended.connect(_on_end)
@@ -293,7 +311,7 @@ func _build() -> void:
 	var title := _mono(20)
 	title.name = "Title"
 	title.text = "  LEVEL UP  ::  select module"
-	title.position = Vector2(60, 78)
+	title.position = Vector2(60, 46)
 	_overlay.add_child(title)
 
 	# A column, rather than two hardcoded y positions. The cards stretch to the
@@ -302,8 +320,8 @@ func _build() -> void:
 	# drawn underneath the first card.
 	var column := VBoxContainer.new()
 	column.name = "Column"
-	column.position = Vector2(60, 150)
-	column.add_theme_constant_override("separation", 18)
+	column.position = Vector2(60, 88)
+	column.add_theme_constant_override("separation", 14)
 	_overlay.add_child(column)
 
 	var row := HBoxContainer.new()
@@ -311,19 +329,36 @@ func _build() -> void:
 	row.add_theme_constant_override("separation", 18)
 	column.add_child(row)
 
+	var actions := HBoxContainer.new()
+	actions.name = "Actions"
+	actions.add_theme_constant_override("separation", 14)
+	column.add_child(actions)
+
+	_reroll = Button.new()
+	_reroll.name = "Reroll"
+	_reroll.text = " Reroll (2 free)"
+	_reroll.custom_minimum_size = Vector2(240, 34)
+	_reroll.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	_reroll.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	_reroll.focus_mode = Control.FOCUS_NONE
+	_reroll.set_meta("base", _reroll.text)
+	_reroll.set_meta("tint", BADGE_CYAN)
+	actions.add_child(_reroll)
+	_reroll.pressed.connect(_reroll_current)
+	_reroll.mouse_entered.connect(_hover_reroll)
+
 	_decline = Button.new()
 	_decline.name = "Decline"
 	# A leading space, so the selection marker can replace it without the label
 	# shifting sideways as the highlight moves.
-	_decline.text = " decline  ->  +25 salvage"
 	_decline.custom_minimum_size = Vector2(260, 34)
 	# Left-aligned in a box that would otherwise stretch it the full width.
 	_decline.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	_decline.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	_decline.focus_mode = Control.FOCUS_NONE
-	_decline.set_meta("base", _decline.text)
 	_decline.set_meta("tint", DIM)
-	column.add_child(_decline)
+	_set_decline_base(DECLINE_BASE)
+	actions.add_child(_decline)
 	_decline.pressed.connect(_decline_current)
 	# Connected once, here rather than per offer: the cards are rebuilt on every
 	# level-up but this button is not, and reconnecting would stack handlers.
@@ -501,6 +536,12 @@ func _refresh() -> void:
 	if clock_warn != _last_clock_warn:
 		_last_clock_warn = clock_warn
 		_lbl_clock.add_theme_color_override("font_color", WARN if clock_warn == 1 else FG)
+	var alert_gold := _fusion_alert_left > 0.0 and not _fusion_alert_text.is_empty()
+	if alert_gold:
+		banner = _fusion_alert_text
+	if alert_gold != _last_alert_gold:
+		_last_alert_gold = alert_gold
+		_lbl_alert.add_theme_color_override("font_color", RANK if alert_gold else WARN)
 	if _lbl_alert.text != banner:
 		_lbl_alert.text = banner
 	var alert_now := banner != ""
@@ -563,6 +604,8 @@ func _refresh() -> void:
 
 	if _net_panel != null and _net_panel.visible:
 		_refresh_net()
+	if _overlay != null and _overlay.visible:
+		_refresh_offer_affordability()
 
 ## One line per exploit of the LOCAL slot's build. Shared with the run summary,
 ## so the two cannot drift. `resolved` is slot-strided, so each exploit's
@@ -810,6 +853,17 @@ var _net_prev_stall: Dictionary = {}
 ## it, computed from _net_prev_stall deltas.
 var _net_slot_stall: Dictionary = {}
 
+func _on_fusion_compiled(display_name: String) -> void:
+	_fusion_alert_text = "FUSION COMPILED: %s" % display_name
+	_fusion_alert_left = FUSION_ALERT_SECONDS
+	_refresh()
+
+func _set_decline_base(base: String) -> void:
+	if _decline == null:
+		return
+	_decline.text = base
+	_decline.set_meta("base", base)
+
 func _on_cards(cards: Array) -> void:
 	_cards_data = cards
 	_show_cards()
@@ -820,15 +874,21 @@ func _show_cards() -> void:
 	_clear_offer_cards()
 	_cards_data = saved_cards
 	_recipes.visible = false
+	_set_decline_base(DECLINE_BASE)
+	_reroll.visible = true
+	_decline.visible = true
 	_overlay.get_node("Title").text = \
 		"  LEVEL UP  ::  arrows to choose, enter to place, r for recipes, esc to decline"
 	var row: HBoxContainer = card_row()
-	for entry in _cards_data:
+	for ci in _cards_data.size():
+		var entry: Array = _cards_data[ci]
 		var buttons: Array = []
 		var previews: Array = []
-		var card := _make_card(entry, buttons, previews)
+		var card := _make_card(entry, buttons, previews, ci)
 		row.add_child(card)
 		_cards.append(card)
+		_card_borders.append(card.get_meta("rarity_border") if card.has_meta("rarity_border") else DIM)
+		_banish_buttons.append(card.get_meta("banish_button") if card.has_meta("banish_button") else null)
 		_nav.append(buttons)
 		_previews.append(previews)
 		_preview_labels.append(card.get_meta("preview") if card.has_meta("preview") else null)
@@ -837,7 +897,11 @@ func _show_cards() -> void:
 	for ci in _nav.size():
 		var list: Array = _nav[ci]
 		for bi in list.size():
-			(list[bi] as Button).mouse_entered.connect(_hover.bind(ci, bi))
+			var btn := list[bi] as Button
+			if not btn.has_meta("hover_bound"):
+				btn.mouse_entered.connect(_hover_button.bind(ci, btn))
+				btn.set_meta("hover_bound", true)
+	_refresh_offer_affordability()
 	_reset_selection()
 
 ## The cards are rebuilt on every offer, so the selection is too. Index 0 of an
@@ -858,6 +922,12 @@ func _decline_current() -> void:
 		_fusion_buttons = []
 		run.decline_fusion()
 
+func _reroll_current() -> void:
+	if _route_screen or not _fusion_buttons.is_empty():
+		return
+	if run != null:
+		run.reroll_offer()
+
 ## The one screen this feature adds. It reuses the level-up overlay wholesale —
 ## same row, same highlight, same keys — because a second navigation model for a
 ## screen that appears once or twice a run is a second thing to get wrong.
@@ -866,7 +936,11 @@ func _decline_current() -> void:
 ## player's cards: the HUD renders local_slot and nothing else.
 func _clear_offer_cards() -> void:
 	_route_screen = false
-	_decline.visible = true
+	if _reroll != null:
+		_reroll.visible = false
+	if _decline != null:
+		_decline.visible = true
+		_set_decline_base(DECLINE_BASE)
 	_cards_data = []
 	_fusion_buttons = []
 	var row: HBoxContainer = card_row()
@@ -874,6 +948,8 @@ func _clear_offer_cards() -> void:
 		row.remove_child(c)
 		c.queue_free()
 	_cards.clear()
+	_card_borders.clear()
+	_banish_buttons.clear()
 	_nav.clear()
 	_previews.clear()
 	_preview_labels.clear()
@@ -885,12 +961,16 @@ func _on_waiting(unresolved: int) -> void:
 		return
 	if unresolved <= 0:
 		return
+	_decline.visible = false
 	_overlay.get_node("Title").text = "  waiting for %d…" % unresolved
 	_overlay.visible = true
 
 func _on_fusion(matches: Array) -> void:
 	_clear_offer_cards()
 	_recipes.visible = false
+	_reroll.visible = false
+	_decline.visible = true
+	_set_decline_base(DRAFT_CARDS_BASE if (run != null and run.is_round_fusion_open()) else DECLINE_BASE)
 	_overlay.get_node("Title").text = \
 		"  FUSION  ::  arrows to choose, enter to compile, esc to decline"
 	var row: HBoxContainer = card_row()
@@ -921,6 +1001,7 @@ func _on_fusion(matches: Array) -> void:
 		body.add_child(b)
 		row.add_child(card)
 		_cards.append(card)
+		_card_borders.append(DIM)
 		_nav.append([b])
 		_fusion_buttons.append(b)
 	_fusion_buttons.append(decline_button())
@@ -930,7 +1011,9 @@ func _on_fusion(matches: Array) -> void:
 	for ci in _nav.size():
 		var list: Array = _nav[ci]
 		for bi in list.size():
-			(list[bi] as Button).mouse_entered.connect(_hover.bind(ci, bi))
+			var btn := list[bi] as Button
+			btn.mouse_entered.connect(_hover_button.bind(ci, btn))
+			btn.set_meta("hover_bound", true)
 	_overlay.visible = true
 	_reset_selection()
 
@@ -939,9 +1022,9 @@ func _on_fusion(matches: Array) -> void:
 ## locked are omitted entirely — the point of the panel is to show what is
 ## within reach, and a wall of unreachable rows is the opposite of that.
 ##
-## A slot counts as filled only when the module is held AND at max rank, because
-## that is what fusion demands: a triple sitting at rank 3 is not ready, and a
-## panel that said otherwise would be lying about the only gate that matters.
+## A slot counts as filled once the module is held at Exploit.FUSION_MIN_RANK,
+## and [READY] appears strictly when a single exploit row passes lo.can_fuse()
+## (never when three rank-3 constituents sit on separate rows).
 func recipe_lines() -> Array:
 	var unlocked := {}
 	var lo: Loadout = run.loadouts[run.local_slot]
@@ -959,9 +1042,15 @@ func recipe_lines() -> Array:
 				marks += "[ ]"
 			else:
 				var em: EquippedModule = lo.exploits[at[0]].at(at[1])
-				marks += "[x]" if em.rank >= em.module.max_rank else "[-]"
-		out.append("%s  %-18s %s + %s + %s" % [marks, r.fused.display_name,
-			r.vector_id, r.trigger_id, r.payload_id])
+				marks += "[x]" if em.rank >= Exploit.FUSION_MIN_RANK else "[-]"
+		var ready := false
+		for ei in lo.exploits.size():
+			if lo.can_fuse(ei, r.fused):
+				ready = true
+				break
+		var suffix := "  [READY]" if ready else ""
+		out.append("%s  %-18s %s + %s + %s%s" % [marks, r.fused.display_name,
+			r.vector_id, r.trigger_id, r.payload_id, suffix])
 	return out
 
 func fusion_buttons() -> Array:
@@ -971,11 +1060,13 @@ func _reset_selection() -> void:
 	_col = 0
 	_row = 0
 	_on_decline = false
+	_bottom_idx = 0
 	while _col < _nav.size() and (_nav[_col] as Array).is_empty():
 		_col += 1
 	if _col >= _nav.size():
 		_col = 0
 		_on_decline = true
+		_bottom_idx = 0
 	_apply_highlight()
 
 const COLUMN_NAMES := ["VECTOR", "TRIGGER", "PAYLOAD"]
@@ -1014,9 +1105,9 @@ func _column_marks(slot: int) -> Control:
 ## which after the column is fixed can only be a max-rank duplicate, an id
 ## already held elsewhere, or a trigger that would leave the board with nothing
 ## firing on its own — all three worth naming rather than greying out silently.
-func _row_button(m: Module, e: int, target) -> Button:
+func _row_button(m: Module, e: int, target, rank_delta: int = 1) -> Button:
 	var b := Button.new()
-	b.custom_minimum_size = Vector2(0, 34)
+	b.custom_minimum_size = Vector2(0, 32)
 	b.add_theme_font_size_override("font_size", 12)
 	b.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	var sl := Exploit.slot_index_of(int(m.slot))
@@ -1043,7 +1134,8 @@ func _row_button(m: Module, e: int, target) -> Button:
 		match target.action:
 			Loadout.Rule.RANK_UP:
 				mark = "^"
-				detail = "rank %d -> %d" % [occupant.rank, occupant.rank + 1]
+				detail = "rank %d -> %d" % [occupant.rank,
+					mini(occupant.rank + maxi(1, rank_delta), m.max_rank)]
 				tint = RANK
 			Loadout.Rule.REPLACE:
 				mark = "x"
@@ -1086,28 +1178,81 @@ func _spacer() -> Control:
 	c.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	return c
 
+func _card_code(card_index: int, m) -> int:
+	if run == null:
+		return OfferManager.SALVAGE_CODE
+	var open: Dictionary = run.offers.open[run.local_slot]
+	if not open.is_empty():
+		var kind: int = int(open.get("kind", -1))
+		if kind != OfferManager.OfferKind.FUSION and kind != OfferManager.OfferKind.ROUTE:
+			var contents: PackedInt32Array = open.get("contents", PackedInt32Array())
+			if card_index >= 0 and card_index < contents.size():
+				return int(contents[card_index])
+	return run._encode_card(m)
+
+func _rarity_border(rarity: int) -> Color:
+	match rarity:
+		OfferManager.Rarity.RARE:
+			return RARITY_RARE_COLOR
+		OfferManager.Rarity.EPIC:
+			return RARITY_EPIC_COLOR
+		_:
+			return DIM
+
+func _make_recipe_badge(lo: Loadout, m: Module, targets: Array, rank_delta: int) -> Label:
+	var badge: Dictionary = RecipeTable.card_badge(lo, m, rank_delta)
+	if badge.is_empty():
+		return null
+	var row_tag: String = (" [ROW %d]" % (int(badge[&"row"]) + 1)) if targets.size() > 1 else ""
+	var fused_name: String = String(badge.get(&"fused", ""))
+	var text := ""
+	var col := BADGE_CYAN
+	match badge.get(&"kind", &""):
+		&"ready":
+			text = "FUSION READY%s: %s" % [row_tag, fused_name]
+			col = RANK
+		&"completes":
+			text = "COMPLETES%s: %s" % [row_tag, fused_name]
+			col = BADGE_CYAN
+		&"progress":
+			text = "RECIPE %d/3%s -> %s" % [int(badge.get(&"count", 2)), row_tag, fused_name]
+			col = BADGE_MUTED_CYAN
+		_:
+			return null
+	var lbl := _mono(11)
+	lbl.name = "RecipeBadge"
+	lbl.text = text
+	lbl.add_theme_color_override("font_color", col)
+	return lbl
+
 ## `out_buttons` collects this card's pressable rows, in the order they are laid
 ## out, and `out_previews` the resolved comparison for each of them — the two
 ## stay index-aligned because the keyboard indexes rows through `_nav` and reads
 ## the comparison with the same number. Gathered while building rather than by
 ## walking children afterwards: the builder already knows which rows are legal,
 ## and a walker would have to re-derive it from the node tree.
-func _make_card(entry: Array, out_buttons: Array, out_previews: Array = []) -> Control:
+func _make_card(entry: Array, out_buttons: Array, out_previews: Array = [],
+		card_index: int = 0) -> Control:
 	var m = entry[0]
 	var targets: Array = entry[1]
+	var rarity: int = int(entry[2]) if entry.size() >= 3 else OfferManager.Rarity.STANDARD
+	if m == null:
+		rarity = OfferManager.Rarity.STANDARD
+	var rank_delta: int = rarity + 1
 	var card := PanelContainer.new()
+	card.set_meta("rarity_border", _rarity_border(rarity))
 	# A minimum height, and a spacer above the buttons in every branch below.
 	# HBoxContainer already stretches all three cards to the tallest one, so
 	# without the spacer a card with a short stats line floats its buttons up
 	# and the rows of buttons no longer line up across the screen. The height
-	# carries one 34 px button plus 7 px separation per exploit row, plus the
-	# fixed comparison block — reserved rather than fitted, so navigating from
-	# a one-line diff to a five-line one does not move the buttons under the
-	# cursor.
-	card.custom_minimum_size = Vector2(268,
-		121.0 + 41.0 * Loadout.MAX_EXPLOITS + PREVIEW_LINE_H * PREVIEW_MAX_LINES)
+	# carries one 32 px button plus 5 px separation per exploit row, the compact
+	# banish footer, plus the fixed comparison block — reserved rather than
+	# fitted, so navigating from a one-line diff to a five-line one does not
+	# move the buttons under the cursor.
+	card.custom_minimum_size = Vector2(286,
+		150.0 + 37.0 * Loadout.MAX_EXPLOITS + PREVIEW_LINE_H * PREVIEW_MAX_LINES)
 	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 7)
+	box.add_theme_constant_override("separation", 5)
 	card.add_child(box)
 
 	if m == null:
@@ -1118,7 +1263,7 @@ func _make_card(entry: Array, out_buttons: Array, out_previews: Array = []) -> C
 		var b := Button.new()
 		b.text = " +50 salvage"
 		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		b.custom_minimum_size = Vector2(0, 34)
+		b.custom_minimum_size = Vector2(0, 32)
 		b.add_theme_font_size_override("font_size", 12)
 		b.focus_mode = Control.FOCUS_NONE
 		b.set_meta("base", b.text)
@@ -1134,13 +1279,28 @@ func _make_card(entry: Array, out_buttons: Array, out_previews: Array = []) -> C
 	var name_label := _mono(16)
 	name_label.text = m.display_name
 	box.add_child(name_label)
+	if rarity == OfferManager.Rarity.RARE:
+		var rlbl := _mono(11)
+		rlbl.name = "RarityBadge"
+		rlbl.text = "[OVERCLOCKED +2]"
+		rlbl.add_theme_color_override("font_color", RARITY_RARE_COLOR)
+		box.add_child(rlbl)
+	elif rarity == OfferManager.Rarity.EPIC:
+		var rlbl := _mono(11)
+		rlbl.name = "RarityBadge"
+		rlbl.text = "[ZERO-DAY +3]"
+		rlbl.add_theme_color_override("font_color", RARITY_EPIC_COLOR)
+		box.add_child(rlbl)
+	var badge_lbl := _make_recipe_badge(run.loadouts[run.local_slot], m, targets, rank_delta)
+	if badge_lbl != null:
+		box.add_child(badge_lbl)
 	# Show the resolved comparison instead of raw contributions. A bounded
 	# scrollable region keeps every replacement loss available without moving
 	# the row buttons as the selection changes.
 	var preview := RichTextLabel.new()
 	preview.add_theme_font_size_override("normal_font_size", 11)
 	preview.add_theme_color_override("default_color", FG)
-	preview.custom_minimum_size = Vector2(244, PREVIEW_LINE_H * PREVIEW_MAX_LINES)
+	preview.custom_minimum_size = Vector2(258, PREVIEW_LINE_H * PREVIEW_MAX_LINES)
 	preview.scroll_active = true
 	box.add_child(preview)
 	card.set_meta("preview", preview)
@@ -1152,11 +1312,36 @@ func _make_card(entry: Array, out_buttons: Array, out_previews: Array = []) -> C
 		by_row[t.exploit] = t
 	for e in Loadout.MAX_EXPLOITS:
 		var t = by_row.get(e)
-		var rb := _row_button(m, e, t)
+		var rb := _row_button(m, e, t, rank_delta)
 		box.add_child(rb)
 		if not rb.disabled:
 			out_buttons.append(rb)
-			out_previews.append(_preview_text(m, t))
+			out_previews.append(_preview_text(m, t, rank_delta))
+
+	var code := _card_code(card_index, m)
+	if OfferManager.is_banishable_code(code, run._modules.size(), run._recipes.size()):
+		var banishes_left: int = int(run.offers.banishes_left[run.local_slot])
+		var bb := Button.new()
+		bb.name = "Banish"
+		bb.text = " Banish (%d)" % banishes_left
+		bb.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		bb.custom_minimum_size = Vector2(0, 26)
+		bb.add_theme_font_size_override("font_size", 11)
+		bb.focus_mode = Control.FOCUS_NONE
+		bb.set_meta("base", bb.text)
+		bb.set_meta("tint", WARN)
+		bb.pressed.connect(run.banish_card.bind(card_index))
+		bb.mouse_entered.connect(_hover_button.bind(card_index, bb))
+		bb.set_meta("hover_bound", true)
+		bb.disabled = banishes_left <= 0
+		if bb.disabled:
+			bb.add_theme_stylebox_override("disabled", _panel(OFF))
+			bb.add_theme_color_override("font_disabled_color", OFF)
+		else:
+			out_buttons.append(bb)
+			out_previews.append("Banish this module for the rest of the run.")
+		box.add_child(bb)
+		card.set_meta("banish_button", bb)
 	return card
 
 ## The trigger conditions as a player reads them, in enum order.
@@ -1218,25 +1403,20 @@ func _clone_row(ex: Exploit) -> Exploit:
 ## total, and two floors clamp the result. Compiling a clone means the number
 ## on the card is the number the run will hold, and there is no second copy of
 ## the arithmetic to drift from Compiler.build.
-func _preview_text(m: Module, target) -> String:
+func _preview_text(m: Module, target, rank_delta: int = 1) -> String:
 	if target == null:
 		return ""
 	var lo: Loadout = run.loadouts[run.local_slot]
 	var live: Exploit = lo.exploits[target.exploit] \
 		if target.exploit < lo.exploits.size() else Exploit.new()
 	var after_ex := _clone_row(live)
-	if target.action == Loadout.Rule.RANK_UP:
-		var em := after_ex.holds(m.id)
-		if em != null:
-			em.rank += 1
-	else:
-		# EMPTY_SLOT, a founding row and REPLACE are the same write: the column
-		# is fixed by the module's slot, and Loadout._displace clears exactly
-		# the occupant of that column before placing.
-		after_ex.set_at(target.slot, EquippedModule.new(m))
+	var sim := Loadout.new()
+	sim.mult = lo.mult
+	sim.exploits = [after_ex]
+	var overflow: int = sim.place_at(m, 0, target.slot, rank_delta)
 	var comparison := Loadout.new()
 	comparison.mult = lo.mult
-	comparison.exploits = [live, after_ex]
+	comparison.exploits = [live, sim.exploits[0]]
 	var compiled := comparison.compile_all()
 	var before: ResolvedExploit = compiled[0]
 	var after: ResolvedExploit = compiled[1]
@@ -1266,6 +1446,8 @@ func _preview_text(m: Module, target) -> String:
 		if absf(a - b) <= 1e-6:
 			continue
 		lines.append("%s %s -> %s" % [f[1], f[2] % b, f[2] % a])
+	if overflow > 0:
+		lines.append("Overflow: +%d salvage" % (overflow * OfferManager.OVERFLOW_SALVAGE))
 	return "\n".join(lines)
 
 ## A run summary rather than a verdict line. This is where a run becomes
@@ -1320,48 +1502,174 @@ func _restart() -> void:
 ## The button Enter would press, or null when there is nothing to press.
 func highlighted() -> Button:
 	if _on_decline:
-		return _decline
+		var bottom := _bottom_buttons()
+		if bottom.is_empty():
+			return null
+		return bottom[clampi(_bottom_idx, 0, bottom.size() - 1)]
 	if _col < 0 or _col >= _nav.size():
 		return null
 	var list: Array = _nav[_col]
 	return list[_row] if _row >= 0 and _row < list.size() else null
 
-## The card strip and the decline button, so their placement is assertable.
+## The card strip and the bottom action buttons, so their placement is assertable.
 func card_row() -> Control:
 	return _overlay.get_node("Column/Row")
+
+func reroll_button() -> Button:
+	return _reroll
 
 func decline_button() -> Button:
 	return _decline
 
-## Down past the last row lands on decline, and once more wraps to the top, so
-## every option is reachable without knowing a shortcut exists.
+func banish_buttons() -> Array:
+	return _banish_buttons
+
+func _bottom_buttons() -> Array:
+	var out: Array = []
+	if _reroll != null and _reroll.visible and not _reroll.disabled:
+		out.append(_reroll)
+	if _decline != null and _decline.visible and not _decline.disabled:
+		out.append(_decline)
+	return out
+
+## Keep Reroll and Banish labels, disabled state, and navigation membership in
+## sync with live run state — called from _show_cards, _refresh, and _process
+## while the overlay is visible (even while run.paused == true).
+func _refresh_offer_affordability() -> void:
+	if run == null or _overlay == null or (not _overlay.visible and _cards_data.is_empty()):
+		return
+	if _route_screen or not _fusion_buttons.is_empty():
+		return
+	var ls: int = run.local_slot
+	var open: Dictionary = run.offers.open[ls]
+	var rerolls_left: int = int(run.offers.rerolls_left[ls])
+	var banishes_left: int = int(run.offers.banishes_left[ls])
+	var paid_rerolls: int = int(open.get("paid_rerolls", 0)) if not open.is_empty() else 0
+	var was_sel := highlighted()
+	var need_rehighlight := false
+
+	if _reroll != null and _reroll.visible:
+		var base := ""
+		var can_reroll := false
+		if rerolls_left > 0:
+			base = " Reroll (%d free)" % rerolls_left
+			can_reroll = true
+		else:
+			var cost: int = OfferManager.reroll_cost(paid_rerolls)
+			base = " Reroll (%d salvage)" % cost
+			can_reroll = paid_rerolls < OfferManager.PAID_REROLL_MAX \
+				and run.spendable_salvage() >= cost
+		var prev_base: String = _reroll.get_meta("base", "")
+		var prev_disabled: bool = _reroll.disabled
+		if prev_base != base or prev_disabled != (not can_reroll):
+			_reroll.set_meta("base", base)
+			_reroll.disabled = not can_reroll
+			if _reroll.disabled:
+				_reroll.text = base
+				_reroll.add_theme_stylebox_override("disabled", _panel(OFF))
+				_reroll.add_theme_color_override("font_disabled_color", OFF)
+			if _on_decline:
+				var bottom := _bottom_buttons()
+				if bottom.is_empty():
+					_on_decline = false
+					_bottom_idx = 0
+				else:
+					var kept := bottom.find(was_sel)
+					_bottom_idx = kept if kept >= 0 else clampi(_bottom_idx, 0, bottom.size() - 1)
+			need_rehighlight = true
+
+	for ci in _banish_buttons.size():
+		var bb = _banish_buttons[ci]
+		if bb == null:
+			continue
+		var btn := bb as Button
+		var b_base := " Banish (%d)" % banishes_left
+		var b_disabled := banishes_left <= 0
+		var prev_b_base: String = btn.get_meta("base", "")
+		var prev_b_disabled: bool = btn.disabled
+		if prev_b_base != b_base or prev_b_disabled != b_disabled:
+			btn.set_meta("base", b_base)
+			btn.disabled = b_disabled
+			var list: Array = _nav[ci] if ci < _nav.size() else []
+			var idx := list.find(btn)
+			if b_disabled:
+				btn.text = b_base
+				btn.add_theme_stylebox_override("disabled", _panel(OFF))
+				btn.add_theme_color_override("font_disabled_color", OFF)
+				if idx >= 0:
+					list.remove_at(idx)
+					if ci < _previews.size() and idx < (_previews[ci] as Array).size():
+						(_previews[ci] as Array).remove_at(idx)
+					if not _on_decline and _col == ci:
+						if list.is_empty():
+							_on_decline = true
+							_bottom_idx = 0
+							_row = 0
+						else:
+							_row = mini(_row, list.size() - 1)
+			else:
+				if idx < 0 and ci < _nav.size():
+					list.append(btn)
+					if ci < _previews.size():
+						(_previews[ci] as Array).append(
+							"Banish this module for the rest of the run.")
+			need_rehighlight = true
+
+	if need_rehighlight:
+		_apply_highlight()
+
+## Down past the last row (and Banish) lands on the bottom strip (Reroll /
+## Decline), and once more wraps to the top, so every option is reachable
+## without knowing a shortcut exists.
 func _move_row(delta: int) -> void:
 	if _route_screen:
 		return
+	var bottom := _bottom_buttons()
+	var bn := bottom.size()
 	if _nav.is_empty():
+		if bn > 0:
+			_on_decline = true
+			_bottom_idx = posmod(_bottom_idx + delta, bn)
+			_apply_highlight()
 		return
 	var n: int = (_nav[_col] as Array).size()
-	var at := n if _on_decline else _row
-	at = posmod(at + delta, n + 1)
-	_on_decline = at == n
-	_row = 0 if _on_decline else at
+	var total := n + bn
+	if total == 0:
+		return
+	var at := (n + clampi(_bottom_idx, 0, maxi(0, bn - 1))) if _on_decline else _row
+	at = posmod(at + delta, total)
+	if at >= n:
+		_on_decline = true
+		_bottom_idx = at - n
+		_row = 0
+	else:
+		_on_decline = false
+		_bottom_idx = 0
+		_row = at
 	_apply_highlight()
 
-## Sideways picks a different MODULE. Cards with no legal row at all are passed
-## over rather than landed on, and from decline this steps back onto the grid —
-## decline spans the width, so there is nothing sideways of it to reach.
+## Sideways picks a different MODULE, or moves between Reroll and Decline when
+## on the bottom strip with both active. Cards with no legal row at all are
+## passed over rather than landed on.
 func _move_card(delta: int) -> void:
+	if _on_decline:
+		var bottom := _bottom_buttons()
+		if bottom.size() > 1:
+			_bottom_idx = posmod(_bottom_idx + delta, bottom.size())
+			_apply_highlight()
+			return
 	if _nav.is_empty():
 		return
 	var was_decline := _on_decline
 	_on_decline = false
+	_bottom_idx = 0
 	for _try in _nav.size():
 		_col = posmod(_col + delta, _nav.size())
 		if not (_nav[_col] as Array).is_empty():
 			break
 	var n: int = (_nav[_col] as Array).size()
 	if n == 0:
-		_on_decline = true          # no card has a legal row; only decline left
+		_on_decline = true          # no card has a legal row; only bottom strip left
 	else:
 		_row = 0 if was_decline else mini(_row, n - 1)
 	_apply_highlight()
@@ -1374,24 +1682,64 @@ func _activate() -> void:
 		b.pressed.emit()
 
 func _hover(card: int, row: int) -> void:
+	if card < 0 or card >= _nav.size():
+		return
+	var list: Array = _nav[card]
+	if row < 0 or row >= list.size():
+		return
+	if not _route_screen and (list[row] as Button).disabled:
+		return
 	_col = card
 	_row = row
 	_on_decline = false
+	_bottom_idx = 0
+	_apply_highlight()
+
+func _hover_button(card: int, btn: Button) -> void:
+	if card < 0 or card >= _nav.size():
+		return
+	var idx: int = (_nav[card] as Array).find(btn)
+	if idx >= 0:
+		_hover(card, idx)
+
+func _hover_reroll() -> void:
+	if _reroll == null or not _reroll.visible or _reroll.disabled:
+		return
+	var idx := _bottom_buttons().find(_reroll)
+	if idx < 0:
+		return
+	_on_decline = true
+	_bottom_idx = idx
 	_apply_highlight()
 
 func _hover_decline() -> void:
+	if _decline == null or not _decline.visible or _decline.disabled:
+		return
+	var idx := _bottom_buttons().find(_decline)
+	if idx < 0:
+		return
 	_on_decline = true
+	_bottom_idx = idx
 	_apply_highlight()
 
 ## The selected card is lit and the others dimmed, and inside it the selected
-## row is marked and brightened. Both, because the card is the module and the
-## row is only where it goes — a row marked on its own does not say what is
-## about to be placed.
+## row is marked and brightened. Rarity border hues (cyan for RARE, gold for
+## EPIC) are preserved across highlight transitions rather than clobbered to
+## FG/DIM.
 func _apply_highlight() -> void:
 	for ci in _cards.size():
 		var lit: bool = ci == _col and not _on_decline
+		var base_border: Color = _card_borders[ci] if ci < _card_borders.size() else DIM
+		var border_col: Color
+		if base_border == DIM:
+			border_col = FG if lit else DIM
+		elif lit:
+			border_col = base_border
+		else:
+			border_col = Color(base_border.r * 0.65, base_border.g * 0.65,
+				base_border.b * 0.65, 0.85)
 		(_cards[ci] as PanelContainer).add_theme_stylebox_override(
-			"panel", _panel(FG if lit else DIM, 2 if lit else 1))
+			"panel", _panel(border_col, 2 if lit else 1))
 		# The comparison belongs to the row the highlight is ON, so it is
 		# written here rather than baked into the button: it follows the
 		# selection whether the mouse or the keyboard moved it, and an unlit
@@ -1409,7 +1757,14 @@ func _apply_highlight() -> void:
 	for ci in _nav.size():
 		for b in _nav[ci]:
 			_mark(b, b == sel)
-	if _decline != null:
+	if _reroll != null and _reroll.visible:
+		if _reroll.disabled:
+			_reroll.text = _reroll.get_meta("base", _reroll.text)
+			_reroll.add_theme_stylebox_override("disabled", _panel(OFF))
+			_reroll.add_theme_color_override("font_disabled_color", OFF)
+		else:
+			_mark(_reroll, _reroll == sel)
+	if _decline != null and _decline.visible:
 		_mark(_decline, _decline == sel)
 
 func _mark(b: Button, on: bool) -> void:
@@ -1589,10 +1944,16 @@ func _process(d: float) -> void:
 				var deadline: int = offer["deadline"]
 				if deadline >= 0:
 					_route_status.text += "   /   auto-vote route 1 in %ds" % maxi(0, ceili(float(deadline - run.tick) / 60.0))
+	if _fusion_alert_left > 0.0:
+		_fusion_alert_left = maxf(0.0, _fusion_alert_left - d)
+		if _fusion_alert_left <= 0.0:
+			_fusion_alert_text = ""
+			_refresh()
 	if run != null and _vignette != null:
 		_vignette.color.a = clampf(run._vignette, 0.0, 1.0) * 0.30
 	if _overlay.visible:
 		_nav_repeat(d)
+		_refresh_offer_affordability()
 	if run != null and not run.paused:
 		if _overlay.visible:
 			_overlay.visible = false
@@ -1649,6 +2010,7 @@ func _on_route() -> void:
 		body.add_child(button)
 		row.add_child(card)
 		_cards.append(card)
+		_card_borders.append(DIM)
 		_nav.append([button])
 	_overlay.visible = true
 	_reset_selection()
