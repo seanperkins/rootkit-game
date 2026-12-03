@@ -1,4 +1,4 @@
-> Generated: 2026-11-28 | Token-lean format for LLM context
+> Generated: 2026-12-03 | Token-lean format for LLM context
 
 # ROOTKIT — Architecture
 
@@ -23,102 +23,86 @@ Solo uses the same record-driven simulation as a multiplayer session.
 | `scripts/core/` | `Grid`, `FlowField`, deterministic `DetMath` |
 | `scripts/build/` | Pure module/equipped-module/exploit/loadout/compiler/resolved-exploit/player-sheet layer |
 | `scripts/combat/` | Packed `Population` and ordered `HitQueue` adjudication |
-| `scripts/run/` | Run coordinator, spawning, terrain, teleporter, zone panels, held blocks, HUD, backdrop, props, pure `Feel` |
-| `scripts/net/` | Lockstep, session state, codec, ENet transport and presentation diagnostics |
-| `scripts/audio/` | Synthesized sound bank, SFX drain, threat-driven music + harmonic ensemble |
-| `scripts/meta/` | `SaveGame`, `BuildInfo`, hub/shop/lobby and settings |
+| `scripts/run/` | Run coordinator, `OfferManager`, `ArenaCaches`, `SpawnDirector`, `Terrain`, `Teleporter`, `ZonePanels`, `Blocks`, HUD, backdrop, props, pure `Feel` |
+| `scripts/net/` | `Lockstep`, `NetworkSession`, `Protocol`, ENet `Transport` |
+| `scripts/audio/` | Pure `Synth` DSP, `BusFx` bus effects, priority `Sfx` pool, adaptive stereo stem `Music` + harmonic ensemble |
+| `audio/music/` | 8 reproducible 44.1 kHz stereo darksynth `.ogg` loops (`tools/render_music.py`) |
+| `scripts/meta/` | `SaveGame` (shop, Fusion Codex, Security Levels), `BuildInfo`, hub/shop/codex/lobby and settings |
 | `scripts/update/` | Signed feed/archive verification and updater lifecycle |
 | `scripts/ui/` | Shared terminal theme, HUD chrome and global CRT overlay |
 | `data/` | Code-defined module/enemy/recipe/program/route registries and `SessionRules` |
 | `relay/` | Room-code relay server + NAT-punch rendezvous (`RelayFrame`, `RelayRooms`, `RelayServer`) |
 | `shaders/` | Procedural glyph, CRT and vignette rendering |
-| `tests/`, `tools/` | Headless suites/perf fixture, windowed probes, manual/release tooling |
+| `tests/`, `tools/` | Headless suites/perf fixture, windowed probes, stem generator, manual/release tooling |
 
-Pure build, `Feel`, `Synth`, `Lockstep`, `NetworkSession`, `Protocol`, `RelayFrame` and `RelayRooms`
-require no scene tree. `Transport` is the only ENet-touching class in the game client.
-The simulation publishes events/state; audio and UI read them in the opposite direction
-rather than being called from combat.
+Pure build, `Feel`, `OfferManager`, `ArenaCaches`, `Synth`, `BusFx`, `Lockstep`, `NetworkSession`,
+`Protocol`, `RelayFrame` and `RelayRooms` require no scene tree. `Transport` is the only ENet-touching
+client class. Simulation publishes events/state; audio and UI read in the reverse direction.
 
 ## Dependency graph
 
 ```
-meta_screen → SaveGame / BuildInfo
-     │ lobby → NetworkSession + Transport
+meta_screen → SaveGame (shop, Codex, Security) / BuildInfo / hub_ambient.ogg + UI Sfx
+     │ lobby → NetworkSession (turbo, security_level) + Transport
      │ START: configure_session; reparent Transport, attach_transport
      v
-run.gd → NetworkSession → Lockstep ← Transport (polled above guard)
-  ├─ descriptor roster/counters → PlayerStats → Loadout → Compiler → ResolvedExploit
-  ├─ SpawnDirector, Terrain (single active subnet), Blocks
-  ├─ Population ×5: enemies, projectiles, shards, botnet, hostiles
+run.gd → NetworkSession → Lockstep (with FLAG_SKILL) ← Transport (polled above guard)
+  ├─ descriptor roster/counters/turbo/security → PlayerStats → Loadout → Compiler → ResolvedExploit
+  ├─ OfferManager (rarities, reroll/banish, round fusion), ArenaCaches (caches/pickups/chests)
+  ├─ SpawnDirector (waves + set-piece events), Terrain (single active subnet), Blocks
+  ├─ Population ×5: enemies, projectiles, shards (tiered/merged), botnet, hostiles
   ├─ Grid: window over party bounds; FlowField ×4: boss approach
-  ├─ HitQueue → drain → death/flip → recycle
-  ├─ Feel.sfx → SFX drains; Feel.voice_pending + threat() → Music polls
+  ├─ HitQueue → drain (crits, exposed corruption, shatter) → death/flip → recycle
+  ├─ Feel.sfx → Sfx (priority + XP combo) · Feel.voice_pending + threat() → Music (stems + ensemble + LPF ducking)
   └─ UI / backdrop / props / zone_panels / teleporter / MultiMeshes: presentation
 
 Updater + CRTOverlay survive menu ↔ run scene changes.
 ```
 
-`_derive_roster` reads each immutable roster row's `program` through `ProgramTable`:
-Operator starts `packet`, Ghost `spike`, Bulwark `broadcast`, Virus `chain` + `corrupt`.
-All start without an equipped trigger. Program sidegrades apply after counter-derived
-`PlayerStats` multipliers/sheet stats; remote builds never read local preferences.
-Card previews use a temporary `Loadout` and `compile_all`, never duplicate math.
+`_derive_roster` reads each immutable roster row's `program` through `ProgramTable` (starter vector,
+active skill, passive) plus `turbo` and `security_level` from the descriptor; remote builds never
+read local preferences. Card previews compile a temporary `Loadout`, never duplicating compiler math.
 
 ## Tick — `run._physics_process`
 
 | Order above the world guard | Responsibility |
 |---|---|
-| `_snapshot_render_state`, `_poll_local_input` | Snapshot previous transforms, sample/stage the next full input record |
+| `_snapshot_render_state`, `_poll_local_input` | Snapshot previous transforms, sample/stage full record (`move`, `aim`, `card`, `target`, `offer`, `FLAG_SKILL`) |
 | Transport poll, `_drain_inbox`, `_reconnect_step`, host relay flush | Incoming records and control; never consulted below the guard |
 | `_present(_dt)` | FX/feel/vignette/falling chunks/teleporter; delta capped at `MAX_PRESENT_DT` |
 | Reconnect hold, `_roster_step`, `_sync_ring_roster`, recovery/ending | Tick-addressed membership and authority boundaries |
 | Ring readiness/snapshot hold | Missing records stall consumption and world advancement |
-| `take`, `_apply_records`, `_resolve_deadlines`, `_settle_offers` | Consume one record set, including card/fusion/route choices, even during modal holds |
-| Transfer countdown, hitstop or world guard | Step armed `transfer_ticks` (commit `_advance_subnet` at 36), decrement hitstop, else step world if active |
+| `take`, `_apply_records`, `_resolve_deadlines`, `_settle_offers` | Consume one record set (card/fusion/route/reroll/banish choices + skill flags), even during modal holds |
+| Transfer countdown, hitstop or world guard | Step armed `transfer_ticks` (commit `_advance_subnet` at 36), decrement hitstop, else step world |
 | `_report_checksum` | Every `CHECKSUM_INTERVAL` ticks after consumption, pruning old checksums |
-
-`user_paused` gates the world only in solo. Online it is a local overlay;
-modal `paused` holds the world while input consumption continues.
 
 | `_step_world` sequence | Work |
 |---|---|
-| `queue.begin_tick`; `_step1_spawn` if FIGHTING | Open queue before producers; spawn waves/minibosses/boss during fighting |
-| `_step2_integrate`; collapse/blocks/network jobs/zones | Fixed-delta movement, life, teleporter/archive triggers, bosses and hazards |
+| `queue.begin_tick`; `_step1_spawn` if FIGHTING | Open queue; spawn waves, minibosses, set-pieces (`RING`/`STAMPEDE`/`COURIER`), and themed bosses |
+| `_step2_integrate`; collapse/blocks/network jobs/zones | Movement, active Program skills, `ArenaCaches` pickups/chests, shard merging, teleporter/archive, hazards |
 | `_step3_rebuild`; boss flow maintenance | Grid once per tick; at most one needed LIVE-slot flow rebuild, round-robin |
-| `_step4_steer`; `_step5_fire`; detect/hostiles | AI, owning-slot weapon emissions, damage/pickups |
-| `_steps78_drain` | Ordered hit adjudication (`execute_below` immune on bosses/minibosses) and death/flip dispatch |
+| `_step4_steer`; `_step5_fire`; detect/hostiles | AI (incl. Data Courier), weapon emissions (with Operator surge & cache damage), pickups |
+| `_steps78_drain` | Ordered adjudication (crits, exposed corruption, shatter, execute immunity), telemetry & death/flip dispatch |
 | recycle/reapproach/splits; `_depth_sort` | Packed-array maintenance and one draw-order sort |
 
-All simulation aging uses `SessionRules.TICK_DT`, not the supplied frame delta.
-`STATE_FIELDS` classifies snapshot/hash fields; `NOT_IN_MANIFEST` explains excluded/reconstructed
-state (`test_manifest` fails on unclassified vars). Restore validates primitives before any write.
-Presentation-aged state (`_hit_flash`, music masks, emission latches, regen flashes) stays in `NOT_IN_MANIFEST`.
-
-`DetMath` supplies simulation transcendentals. It must remain GDScript; engine builds must
-disable FP contraction (`-ffp-contract=off` / `/fp:strict`). Verify with `tools/determinism_cross_arch.sh` on engine bumps.
+All simulation aging uses `SessionRules.TICK_DT`. `STATE_FIELDS` classifies snapshot/hash fields across
+`run`, `offers`, `caches`, `director`, `terrain`, `blocks`, `population`, `flow0..3`, `lockstep`, and RNGs;
+`NOT_IN_MANIFEST` explains excluded/presentation state (`test_manifest` fails on unclassified vars).
+`DetMath` supplies simulation transcendentals (GDScript-only, engine built with FP contraction off).
 
 ## Campaign flow
 
 ```
-hub → solo run or lobby START → run
+hub (Program, TURBO toggle, SEC 0..5, Shop, Codex) → solo or lobby START → run
   subnet 1 (Sentinel Array) / subnet 2 (Worm.exe):
-    boss dies (_is_boss_kill) → CLEARED → bank progress, activate teleporter, begin collapse (75 s)
-    all LIVE slots gather on teleporter pad → OfferKind.ROUTE (3 of 7 routes)
-    plurality vote → arm 90-tick transfer above guard
-    at 36 ticks remaining → _advance_subnet:
-      regenerate single-subnet terrain (seed + subnet + route_active)
-      clear transient populations, heal LIVE slots (30%), reboot DEAD co-op teammates (50% HP)
-      reset director/jobs/boss state, place party on validated entry pad, prime arrivals
-  subnet 3 (Root Cause): boss dies → bank progress → terminal WIN
+    waves + RING/STAMPEDE/COURIER set-pieces + ArenaCaches + Blocks + Network Job (unlocks East Archive)
+    boss dies (_is_boss_kill) → CLEARED → bank progress (×security_salvage_mult), activate teleporter, collapse
+    all LIVE slots gather on pad → OfferKind.ROUTE (3 of 7 routes) → 90-tick transfer (commit at 36)
+    _advance_subnet → regenerate single-subnet terrain + caches, heal LIVE (30%), reboot DEAD co-op (50% HP)
+  subnet 3 (Root Cause): boss dies → bank progress + record_win_security() → terminal WIN + per-exploit DPS screen
 ```
 
-Only the current subnet is loaded (`_make_subnet_terrain`): `terrain.current` is always `0` and
-`terrain.subnet_number` (1..3) identifies its theme. Each subnet reserves four validated entry pads
-(unsafe generation halts with `_refuse_generation` and return-to-menu) plus an optional east
-hidden archive unlocked by completing the subnet's network job (`room_unlocked`, `room_claimed`,
-claimable during `FIGHTING` or `CLEARED`). Reconnects search safe unoccupied footprints near a LIVE
-party in numeric slot order; no-LIVE returns validate their reserved pad or enter `DEAD`.
-Gameplay `SessionRules.PROTOCOL = 7`; `SNAPSHOT_VERSION = 4`.
+Gameplay `SessionRules.PROTOCOL = 10`; `SNAPSHOT_VERSION = 7`.
 
 ## Capacities and budgets
 
@@ -129,44 +113,32 @@ Gameplay `SessionRules.PROTOCOL = 7`; `SNAPSHOT_VERSION = 4`.
 | `MAX_ENEMIES` | 600 | `MAX_PROJECTILES` | 400 |
 | `MAX_SHARDS` | 1500 | `MAX_BOTNET` | 64 |
 | `MAX_HOSTILES` | 200 | `FIRE_BUDGET` | 4 per exploit/tick |
-| `EVENT_BUDGET` | `Loadout.MAX_EXPLOITS * FIRE_BUDGET * MAX_ENEMIES` | Queue capacity | `EVENT_BUDGET * MAX_PLAYERS` |
-| `CASCADE_PASSES` | 8 | `HITSTOP_TICKS` | 4 |
-| `DEPTH_BANDS` | 192 | `ISO_K` | 0.82 |
-| `RECYCLE_RADIUS` / `RECYCLE_PER_TICK` | 1150 / 3 | `MAX_PRESENT_DT` | 0.1 |
+| `ArenaCaches` caps | 12 caches / 24 pickups / 8 chests | `HITSTOP_TICKS` | 4 |
+| `CASCADE_PASSES` | 8 | `DEPTH_BANDS` | 192 |
+| `RECYCLE_RADIUS` / `RECYCLE_PER_TICK` | 1150 / 3 | `ISO_K` | 0.82 |
 | `Lockstep.RING` | 128 | `PROPS_Z` | 8 |
-
-The live grid follows the party's bounding box. Parallel per-entity arrays must reset on spawn and
-relocate with swap-removal (`_relocate_enemy`, `_hostile_life` on `hostiles.despawn`); `_order` is
-rebuilt wholesale by `_depth_sort`.
 
 ## Build, run, test
 
 ```bash
 godot
-tools/run_tests.sh test_build test_slots perf_milestone0  # selected suites + perf gate
-tools/run_tests.sh                                        # all 66 suites + perf_milestone0 (67 runs)
-tools/run_tests.sh --fast                                 # all 66 functional suites, skip perf
+tools/run_tests.sh test_build test_offer_manager perf_milestone0  # selected suites + perf gate
+tools/run_tests.sh                                                # all 72 suites + perf_milestone0 (73 runs)
+tools/run_tests.sh --fast                                         # all 72 functional suites, skip perf
+python3 tools/render_music.py                                     # regenerate audio/music/*.ogg stems
 ```
 
-Named suites replace the default list; they do not implicitly append perf.
-The runner fails a suite on any `SCRIPT ERROR` or `Parse Error` on stderr regardless of printed `PASS`.
+The runner fails on any `SCRIPT ERROR` or `Parse Error` on stderr regardless of printed `PASS`.
 Real-UDP suites (`test_transport_loopback`, `test_relay`, `test_transport_punch`) require loopback UDP.
-Windowed `tools/shot_*.gd` capture real rendering; `--headless` has no texture.
-
-## Online co-op, releases and updates
-
-Menu owns `NetworkSession` + `Transport` until `_launch_session` reparents it into `run`.
-`BuildInfo.version()` is the canonical handshake/updater version; `display_version()` is UI-facing.
-`Updater` fetches GitHub Release `latest.json`, verifies RSA-4096 signatures via `UpdateFeed`, and
-exposes menu-controlled install-now / install-on-quit (HUD notifies without mid-run modals).
+Windowed `tools/shot_*.gd` require a window (`--headless` has no capture texture).
 
 ## Per-area detail
 
 | Map | Covers |
 |---|---|
-| `build.md` | Modules, compilation, auto-slot/fusion rules, release/test tooling |
-| `combat.md` | World, AI, bosses, terrain, teleporter, population, spatial index, campaign |
-| `net.md` | Session rules, wire, relay/punching, recovery, endings and parking |
-| `data.md` | Registries, routes, save schema, hostile-input guards, unlock ladder |
-| `ui.md` | HUD, card previews, hub/shop/lobby, theme, rendering and capture tools |
-| `audio.md` | Synth, SFX pool, generative music, harmonic ensemble and `Feel` |
+| `build.md` | Modules, compilation, rank-3 fusion spike, `card_badge`, release/test tooling |
+| `combat.md` | World, `OfferManager`, active skills, crits/shatter, `ArenaCaches`, wave theatre, bosses, campaign |
+| `net.md` | Session rules (`PROTOCOL 10`), `FLAG_SKILL` wire, relay/punching, recovery, hostile snapshot validation |
+| `data.md` | Registries (16 enemies, 4 programs, 7 routes), save schema (Codex, Security Levels, 10 shop buffs) |
+| `ui.md` | HUD (skill gauge, courier, alerts), rarities/badges/reroll/banish cards, Codex/DPS screen, rendering |
+| `audio.md` | Hybrid darksynth `.ogg` stems, upgraded `Synth` DSP, `BusFx` chain, priority `Sfx`, adaptive `Music` |

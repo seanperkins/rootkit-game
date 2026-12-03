@@ -1,4 +1,4 @@
-> Generated: 2026-11-28 | Token-lean format for LLM context
+> Generated: 2026-12-03 | Token-lean format for LLM context
 
 # Networking — `scripts/net/` and session code in `run.gd`
 
@@ -8,9 +8,9 @@ only INPUT RECORDS cross the wire. Pure classes (`Lockstep`, `NetworkSession`,
 only ENet-touching client class.
 
 ```
-lobby (meta_screen) ──HELLO/WELCOME/START──> immutable descriptor (seed, delay, roster+counters)
-run._ready: _derive_roster ─> every RNG, sheet, build derived from descriptor
-tick (above guard): poll transport ─> ring ─> take(tick) ─> _apply_records
+lobby (meta_screen) ──HELLO/WELCOME/START──> immutable descriptor (seed, delay, turbo, security_level, roster+counters)
+run._ready: _derive_roster ─> every RNG, sheet, build, skill & charge derived from descriptor
+tick (above guard): poll transport ─> ring ─> take(tick) ─> _apply_records (move, aim, choice, FLAG_SKILL)
                     checksum every 60 ticks ─> host compares ─> RESYNC/SNAPSHOT
                     terminal state ─> END_CANDIDATE ─> END_CHECK ─> END
                     peer gone ─> ABSENT(slot, T) · HELLO back ─> PRESENT(slot, R)
@@ -20,7 +20,7 @@ tick (above guard): poll transport ─> ring ─> take(tick) ─> _apply_records
 
 | Const | Value | Const | Value |
 |---|---|---|---|
-| `PROTOCOL` | **7** | `SNAPSHOT_VERSION` | **4** |
+| `PROTOCOL` | **10** | `SNAPSHOT_VERSION` | **7** |
 | `TICK_DT` | 1/60 | `HITSTOP_TICKS` | 4 |
 | `MAX_PLAYERS` | 4 | `DEFAULT_DELAY` / `LAN_DELAY` | 4 / 3 |
 | `CHOICE_TIMEOUT_TICKS` | 1800 | `CHECKSUM_INTERVAL` | 60 |
@@ -34,74 +34,44 @@ tick (above guard): poll transport ─> ring ─> take(tick) ─> _apply_records
 ## `relay/` — room-code relay & NAT-punch rendezvous
 
 Every peer (including host) dials `RELAY_ADDRESS:43211` as an ENet client; the relay
-forwards opaque game packets on a 1-byte route (`HOST_PEER = 1`, joiners `2..4`,
-broadcast `0` host-only).
-
-| File | Role & hardening |
-|---|---|
-| `relay_frame.gd` (`RelayFrame`, pure) | `route(member, bytes)` / `unroute`; ops `u8 255 + var_to_bytes(dict)` bounded by `RELAY_OP_MAX`; `_primitive` rejects non-finite floats |
-| `relay_rooms.gd` (`RelayRooms`, pure) | Star-only routing (`me != 1 and to != 1` cut); total `int_field()` parsing; `token_peer` cleaned on host close; `IDLE_UNJOINED_MS = 60000` expires unjoined peers; lone hosts expire unconditionally at `ROOM_IDLE_MS`; `Crypto.generate_random_bytes(16)` mints tokens/punch keys; `register_reflexive` pairs star legs and sends 7-field `punch` op; `disconnect_peer` clears punch state |
-| `relay_server.gd` (`RelayServer`) | ENet host + `PacketPeerUDP` on `PUNCH_DISCOVERY_PORT` (43212) for one-way `discover` packets; `relay_main.gd` parses `--port`/`--punch-port` |
+forwards opaque game packets on a 1-byte route (`HOST_PEER = 1`, joiners `2..4`, broadcast `0` host-only).
+- `RelayFrame` (pure): `route`/`unroute`, ops bounded by `RELAY_OP_MAX`, rejects non-finite floats.
+- `RelayRooms` (pure): star-only routing, total `int_field()`, `token_peer` cleanup on host close, `IDLE_UNJOINED_MS = 60000`, unconditional lone-host expiry, `Crypto.generate_random_bytes(16)` tokens/punch keys, `register_reflexive` star pairing.
+- `RelayServer`: ENet host + `PacketPeerUDP` on `43212` for one-way `discover`.
 
 ## `scripts/net/lockstep.gd` — `Lockstep` (pure)
 
-Ring of `RING = 128` ticks × `MAX_PLAYERS` records `{move, aim, card, target, offer}`
-tagged by absolute tick (`_tick_tag`, `_have`). `_required = _present_mask & _live_mask`:
-`ready(tick)` waits on LIVE slots only; DEAD records are stored and ignored; ABSENT not stored.
+Ring of `RING = 128` ticks × `MAX_PLAYERS` records `{move, aim, card, target, offer, flags}`
+(`const FLAG_SKILL := 1`, `_flags: PackedByteArray`). `_required = _present_mask & _live_mask`.
+- `submit(slot, tick, move, card, target, offer, aim=ZERO, flags=0) -> bool`
+- `take(tick, moves, cards, targets, offers, out_aims=[], out_flags=[]) -> bool` (allocation-free)
+- `prime` / `prime_slot` zero `_flags`; `snapshot_window` / `merge_window` carry & validate `"flags": PackedByteArray`.
+- O(1) incremental `_first_desync_tick` tracking in `submit_checksum()` / `prune_checksums()`.
 
-- `submit(slot, tick, move, card, target, offer, aim=ZERO) -> bool`: immutable once stored; returns true only when newly stored.
-- `ready(tick)` / `take(tick, moves, cards, targets, offers, out_aims=[])`: allocation-free, advances `executed`.
-- `mark_live/dead/absent/present`, `prime(first, last)`, `prime_slot(slot, first, last)`, `missing(tick)`, `has_record`, `has_window`.
-- `submit_checksum / desync_at / prune_checksums`: sparse `tick -> {mask, hashes}` with O(1) incremental `_first_desync_tick` tracking (`run._report_checksum` prunes `<= tick - RING - 1`).
-- `snapshot_window(after)` / `merge_window(raw, after)`: merges `(after, after+delay]` keeping newer cells.
+## `scripts/net/protocol.gd` & `scripts/net/transport.gd`
 
-## `scripts/net/protocol.gd` — `Protocol` (pure codec)
-
-14-byte LE envelope (`u8 proto, u8 kind, i32 session, i32 tick, i32 body_len`).
-INPUT: 28 B (`2×f32 move + 2×f32 aim + 3×i32`). RELAY: `u8 n` × 33 B + `u8 m` × 13 B.
-CHECKSUM: `i64`. SNAPSHOT: raw bytes. Control: primitive `Dictionary` via `bytes_to_var`
-(never `_with_objects`), bounded by `CONTROL_MAX`, shape-checked per kind.
-
-`enum Message`: `HELLO WELCOME START INPUT RELAY CHECKSUM RESYNC SNAPSHOT ABSENT PRESENT LEAVE END_CANDIDATE END_CHECK END PING PONG REFUSED`.
-`BOUNDARY_MARGIN = 3`. `valid_tick(kind, tick, ctx)`:
-- `INPUT`/`RELAY`: `[executed, +RING)`; when boundary `>= 0` is armed, `[boundary+1, boundary+1+RING)` if `ctx.reconnecting` else `[mini(executed, boundary+1), boundary+1+RING)`.
-- `CHECKSUM`: `[executed-RING, executed+RING)`.
-- `RESYNC`/`END_CHECK`: `[executed+delay+3, executed+RING]` (skipped while `reconnecting`).
-
-## `scripts/net/transport.gd` — `Transport` (`Node`, ENet)
-
-2 channels: ch 0 reliable-ordered (control, INPUT, RELAY) + unreliable (CHECKSUM); ch 1 reliable (SNAPSHOT).
-Raw `put_packet`/`get_packet`. Signals: `peer_joined`, `peer_left` (emitted before unbind), `snapshot_received`.
-- **Role/sender enforcement:** Strict host/client sender checks on `SNAPSHOT` and all control kinds;
-  relayed `CONTROL` and `SNAPSHOT` stay strictly on the relay path (`allow_direct = false`); `_unbind_peer(id)` deduplicated.
-- **Direct links (relay mode):** `_begin_punch(target)` opens one `DirectLink` per star leg (`max_peers = 2`
-  with `peers` array for simultaneous open), authenticates via `direct_hello`/`direct_ack` with the
-  relay-issued key, and maintains a `DIRECT_REPLAY_MAX = 128` window of replayable sends (INPUT/RELAY only —
-  never CONTROL/SNAPSHOT/CHECKSUM). Failed sends or `disconnect_direct` replay the window over the live
-  relay before teardown. Direct-mode `rejoin()` defers cleanly while `_polling`.
-- **Boundary & safety:** `arm_boundary`/`release_boundary` retain records past an announced boundary
-  (`HELD_MAX`) for post-restore replay. Malformed packets cut at `BAD_PACKETS`; unbound INPUT cuts immediately.
+- **Protocol (pure):** 14-byte LE envelope. **`INPUT_BODY = 29`** (`2×f32 move + 2×f32 aim + 3×i32 choice + u8 flags`), **`RELAY_RECORD = 34`**, `CHECKSUM` `i64`, `SNAPSHOT` raw bytes, control primitive `Dictionary` via `bytes_to_var` (never `_with_objects`).
+  `valid_tick(kind, tick, ctx)` enforces distinct windows for `INPUT`/`RELAY` (reconnecting vs live boundary), `CHECKSUM`, and `RESYNC`/`END_CHECK`.
+- **Transport (`Node`, ENet):** 2 channels (ch 0 reliable-ordered + unreliable CHECKSUM; ch 1 reliable SNAPSHOT). Strict host/client sender checks on `SNAPSHOT` and controls; relayed `CONTROL`/`SNAPSHOT` stay strictly on relay path; `send_input`/`_handle`/`_held` plumb `flags`. Direct punched links (`max_peers = 2`, `DirectLink.peers` simultaneous open) keep `DIRECT_REPLAY_MAX = 128` replayable window (INPUT/RELAY only) for seamless fallback; `rejoin()` defers while `_polling`.
 
 ## `scripts/net/network_session.gd` — `NetworkSession` (pure)
 
-`enum Role { SOLO, HOST, CLIENT }`. Immutable `descriptor {protocol, session_id, seed, delay, choice_timeout, version, roster[{slot, name, program, counters}]}` validated by `validate_descriptor`.
-- `admit()` returns `ADMIT_VERSION_MISMATCH (-2)` on build skew (lobby replies `REFUSED` before cutting) and returns the existing slot on duplicate pre-start `HELLO` from the same peer.
-- `apply_welcome`/`apply_start` refuse build skew (`reject_reason = "version"`).
-- Tracks lobby rows, recovery (`resync_tick`, 3 desyncs → `terminated`), endings (`Outcome {NONE, LOSS, WIN, TERMINATED}`, `end_check_tick`), parking/return (`reconnecting`, `reconnect`, `pending_live_return`, `absent_ticks`).
+Immutable `descriptor {protocol, session_id, seed, delay, choice_timeout, version, turbo, security_level, roster[{slot, name, program, counters}]}` validated by `validate_descriptor` (defaults `turbo = false`, `security_level = 0` when omitted; rejects non-bool `turbo` or out-of-range `security_level`).
+`admit()` returns `ADMIT_VERSION_MISMATCH (-2)` on build skew and existing slot on duplicate pre-start `HELLO`.
 
-## Session lifecycle in `run.gd`
+## Session lifecycle & hostile snapshot validation in `run.gd`
 
-| Concern | Implementation |
-|---|---|
-| Bind/roster | `configure_session`, `attach_transport`, `_allocate_slots`, `_derive_roster` (validated arena-0 pads) |
-| Input | `_poll_local_input` (only `Input.*` site); submits for `executed + delay`; mirrors directly into `inputs`/`aims` only in zero-delay solo |
-| Recovery | `host_detect_desync → announce_resync(R) → host_try_snapshot` (at `executed == R+1`) `→ apply_snapshot`; `_on_snapshot`/`_drain_inbox` enforce host/client role guards; `_terminate` at 3 desyncs |
-| Ending | `_terminal(outcome)` → `END_CANDIDATE → END_CHECK → END` (mismatch triggers fresh `RESYNC`) |
-| Parking/return | `request_park → _host_park_step → _park` (`_parked_health`, offers settled, banked once); `accept_reconnect` (R = executed+delay+3; sends direct `RESYNC`/`PRESENT` to unbound relayed returnees) `→ _return(slot, R)` in numeric slot order via `_return_position` (`OPEN_SEARCH_RINGS`); client `_begin_reconnect` (10 attempts) |
-| Manifest | `STATE_FIELDS` (`SNAPSHOT`/`HASH`/`VARLEN`), `NOT_IN_MANIFEST`; transactional `restore_state` validates primitives + candidate terrain before mutating |
+- **Choice wire codes (`Vector3i(card, target, seq)`):** `>= 0` pick card/fusion/route; `-2` decline (level-round `FUSION` converts in-place to `OfferKind.LEVEL`); `-3` Reroll; `-4` Banish (`target` = card slot).
+- **Manifest & transactional `restore_state`:**
+  - `MANIFEST_FILES` covers `run`, `offers` (`OfferManager`), `caches` (`ArenaCaches`), `director` (incl. `ring_done`/`stampede_done`/`courier_done`), `terrain`, `blocks`, `population`, `flow0..3`, `lockstep` (incl. `_flags`), and RNGs (`rng_card0..3`, etc.).
+  - Pre-write validation checks: `_xp_rem` (`0..19`), `_banked[s].salvage` (`0..salvage`), `_skill_cd`/`_skill_active`/`_skill_dir`/`_virus_aura_acc`/`_flags`, `_magnet_slot`/`_magnet_timer`, `ArenaCaches.validate_state`, bounded `offers` counters (`seq < SEQ_MAX`, `rerolls_left <= 8`, `banishes_left <= 7`, `paid_rerolls <= 1000`), queue/round/pause coherence, exact open `seq == candidate_seq[s]`, timed `deadline`, `_eligible_pool_for` on open cards (no duplicates, `SALVAGE_CODE` `STANDARD` rarity), `can_fuse()` on open fusions, and shape/bounds on queued rows.
+- **Rules:** Apply roster changes at the tick they name (`ABSENT` before T, `PRESENT` after R); host is desync authority; only `END` ends a session; nothing in the tick reads clocks/device/`Engine.*`.
 
-## Rules & suites
+## Suites
 
-- Apply roster changes at the tick they name (`ABSENT` before T, `PRESENT` after R).
-- Host is desync authority; only `END` ends a session; snapshots are primitives only; nothing in the tick reads clocks/device/`Engine.*`.
-- Suites: `test_determinism_rules`, `test_deterministic_math`, `test_start_delay`, `test_meta_derivation`, `test_lockstep`, `test_plurality`, `test_offers`, `test_manifest`, `test_snapshot_hostile`, `test_multiplayer_sim`, `test_lobby`, `test_recovery`, `test_ending`, `test_parking`, `test_reconnect`, `test_bosses`, `test_teleporter`, `test_network_expansion`, `test_relay_frame`, `test_relay_rooms`, plus real-UDP `test_transport_loopback`, `test_relay`, `test_transport_punch`.
+`test_determinism_rules`, `test_deterministic_math`, `test_start_delay`, `test_meta_derivation`,
+`test_lockstep`, `test_plurality`, `test_offer_manager`, `test_offers`, `test_caches`,
+`test_program_skills`, `test_crits_loot`, `test_wave_theatre_security`, `test_manifest`,
+`test_snapshot_hostile`, `test_multiplayer_sim`, `test_lobby`, `test_recovery`, `test_ending`,
+`test_parking`, `test_reconnect`, `test_bosses`, `test_teleporter`, `test_network_expansion`,
+`test_relay_frame`, `test_relay_rooms`, plus real-UDP `test_transport_loopback`, `test_relay`, `test_transport_punch`.

@@ -1,4 +1,4 @@
-> Generated: 2026-11-28 | Token-lean format for LLM context
+> Generated: 2026-12-03 | Token-lean format for LLM context
 
 # Build layer — `scripts/build/` (pure)
 
@@ -23,13 +23,11 @@ enum TriggerKind { INTERVAL, ON_KILL, ON_HIT, ON_DAMAGE_TAKEN,
                    ON_LOW_INTEGRITY, ON_FLIP, ON_LEVEL_UP }
 ```
 
-Both enums are **append-only, never reordered** — values are stored on modules.
-`enum Targeting { NEAREST, STRONGEST, FARTHEST }` is consulted by `CHAIN` and
-homing re-acquire; `PACKET` aims at nearest enemy in `VIEW_RANGE` (falling back
-to facing); `BEAM`/`CONE` fire along owner facing; others resolve from player position.
+Both enums are **append-only, never reordered**. `enum Targeting { NEAREST, STRONGEST, FARTHEST }`
+is consulted by `CHAIN` and homing re-acquire; `PACKET` aims at nearest enemy in `VIEW_RANGE`
+(falling back to facing); `BEAM`/`CONE` fire along facing; others resolve from player position.
 
-`STAT_KEYS` (28) is the *only* legal stat-key set (validate against it, never `ResolvedExploit` fields):
-
+`STAT_KEYS` (28) is the *only* legal stat-key set:
 ```
 damage corruption lifesteal cooldown radius pierce chain_count projectile_speed
 botnet_cap botnet_lifetime botnet_damage_ratio
@@ -38,52 +36,50 @@ travel cadence_mult knockback slow_amount slow_duration shield orbit_count burst
 split_count blast_radius execute_below homing shield_rearm
 ```
 
-Fields: `id, display_name, slot, tags[], max_rank=5, stats{}, vector_kind, trigger_kind, is_fused, targeting`.
-A fused module (from `RecipeTable`, never drawn from `ModuleTable`) is a `VECTOR`
-that also carries `trigger_kind`, absorbing the `TRIGGER` column.
+A fused module (from `RecipeTable`, never drawn from `ModuleTable`) is a `VECTOR` that carries
+its own `trigger_kind`, absorbing the `TRIGGER` column.
 
 ## `exploit.gd` — one weapon
 
 | Member | Note |
 |---|---|
-| `vector`, `trigger` | `EquippedModule` or `null` |
-| `payloads: Array` | `PAYLOAD_SLOTS = 1` — one payload per row |
-| `SLOT_COUNT = 3` | columns: `0 VECTOR`, `1 TRIGGER`, `2 PAYLOAD` |
+| `vector`, `trigger`, `payloads` | `PAYLOAD_SLOTS = 1`, `SLOT_COUNT = 3` (`0 VECTOR`, `1 TRIGGER`, `2 PAYLOAD`) |
+| `FUSION_MIN_RANK` | `3` — all 3 slots at `rank >= 3` qualifies a matched row to fuse |
 | `head_is_fused()` | true when `vector.module.is_fused` — `TRIGGER` column stays empty |
 | `is_incomplete()` | `vector == null`, or (`trigger == null` and not fused) |
-| `is_fully_ranked()` | every equipped module at its own `max_rank` — `Loadout.can_fuse` gate |
+| `is_fusion_ready(min_rank := 3)` | not fused, all 3 slots non-null, every equipped module at `rank >= min_rank` |
+| `is_fully_ranked()` | every equipped module at its own `max_rank` (5) |
 
-Only a missing `VECTOR` makes a row inert (`Compiler.build` sets `r.inert`). A bare
-vector with no trigger fires as `INTERVAL` at `Compiler.BARE_CADENCE`.
-`slot_type(i)` / `slot_index_of(slot)` are a bijection. Also: `equipped()`, `holds(id)`,
-`at(i)`, `set_at(i, em)`, `place(m)`, `free_payload_slot()`, `has_free_slot_for(slot)`.
+Only a missing `VECTOR` makes a row inert. A bare vector fires as `INTERVAL` at `Compiler.BARE_CADENCE`.
 
 ## `loadout.gd` — the board and auto-slot rules
 
 `MAX_EXPLOITS = 5`. `enum Rule { NONE, RANK_UP, EMPTY_SLOT, NEW_EXPLOIT, REPLACE }`.
-`Target(exploit, slot, action, victim)` drives `legal_targets`; `Placement(rule, exploit_index, victim)`
-drives `resolve`/`apply`.
 
 | API | Does |
 |---|---|
 | `start(packet)` | seeds exploit 0 with one `VECTOR` and no trigger (fires at `BARE_CADENCE`) |
-| `legal_targets(m) -> Array[Target]` | every slot `m` may legally occupy |
-| `best_target(targets)` (static) | default highlight: `RANK_UP > EMPTY_SLOT > REPLACE` |
-| `place_at(m, exploit_index, slot_index)` | explicit placement; displaced module's rank is destroyed |
+| `legal_targets(m) -> Array[Target]` | every slot `m` may legally occupy (`best_target`: `RANK_UP > EMPTY_SLOT > REPLACE`) |
+| `place_at(m, ei, si, rank_delta := 1) -> int` | applies `maxi(1, rank_delta)` ranks clamped to `m.max_rank`; returns overflow ranks (`>= 0`) |
 | `resolve(m)` / `apply(m, p)` | auto: rank-up → empty slot → new `VECTOR` row → displace lowest-rank same-slot |
 | `compile_all() -> Array[ResolvedExploit]` | **only runtime caller of `Compiler.build`** (`run._recompile` and UI previews) |
-| `can_fuse(exploit_index, fused)` / `fuse(...)` | recipe completion |
+| `can_fuse(ei, fused)` / `fuse(ei, fused)` | recipe gate & execution |
 | `mult: Dictionary` | absolutes from `PlayerStats.mults(SaveGame.multipliers_from(...))` |
 
-- **Loadout-wide uniqueness:** A module id occupies at most one slot across the whole
-  loadout (`test_build.uniqueness_is_loadout_wide`). `_slot_holding(id)` finds it;
-  `can_fuse()` also refuses a fused id already held anywhere on the board (`holds(fused.id) >= 0`).
-- **Auto-fire survival:** `_fires_unconditionally(ex)` counts bare vectors, `INTERVAL`
-  triggers, and fused `INTERVAL` heads. `strands_auto_fire(m, ei)` refuses placing a
-  non-`INTERVAL` trigger into the board's last unconditionally firing row; `can_fuse`
-  enforces the same `>= 1` resulting-count invariant.
-- **Fusion:** Requires `ex.is_fully_ranked()`, resulting auto-fire count `>= 1`, and
-  `holds(fused.id) < 0`. `fuse` clears trigger/payload and assigns `vector` **last**.
+- **Loadout-wide uniqueness:** A module id occupies at most one slot across the entire loadout.
+- **Auto-fire survival:** `_fires_unconditionally(ex)` counts bare vectors, `INTERVAL` triggers, and
+  fused `INTERVAL` heads; placement and fusion must keep count `>= 1`.
+- **Fusion (`can_fuse`):** Enforces `ex.is_fusion_ready()` (rank 3+ on all 3 slots), **exact constituent
+  recipe match** (`RecipeTable.match_exploit(ex).fused.id == fused.id`), auto-fire survival `>= 1`,
+  and loadout-wide uniqueness (`holds(fused.id) < 0`). `fuse` clears trigger/payload and assigns `vector` last.
+
+## `data/recipe_table.gd` — 20 exact fusions & inline badges
+
+- Every fused module's base `damage` is rounded up to the next `0.5` so its rank-1 output strictly
+  beats its rank-5 constituent triple by **`>= 1.25×`** (`tests/test_fusion.gd` enforces `fdps >= tdps * 1.25`).
+- `RecipeTable.card_badge(lo: Loadout, m: Module, rank_delta := 1) -> Dictionary`: pure deterministic
+  priority lookup returning `{&"kind": &"ready"|"completes"|"progress", &"fused": display_name, &"row": row}`
+  (ignoring fused rows and recipes whose fused head is already held).
 
 ## `compiler.gd` — `Compiler.build(ex, mult) -> ResolvedExploit`
 
@@ -91,70 +87,36 @@ Fold order: **flat module fold (vector, payloads sorted by id, trigger) → cade
 
 | Const | Value | Why |
 |---|---|---|
-| `MIN_COOLDOWN` | 0.05 | absolute floor (binds null-vector only) |
-| `MIN_CADENCE_FRACTION` | 0.12 | proportional floor relative to vector's own base cooldown |
-| `MAX_PROJECTILE_SPEED` | 960.0 | `60 × (PROJECTILE_RADIUS 4 + ENEMY_RADIUS 12)` |
-| `MAX_EXECUTE` | 0.5 | finisher ceiling |
-| `MAX_HOMING` | 4.0 | turn-rate ceiling |
-| `MAX_BURST` | 12 | matches `run.BURST_MAX` so previews equal combat emissions |
-| `VECTOR_RADIUS_RANK` | 0.25 | fraction of rank collected by a vector's `radius`/`blast_radius` |
-| `BARE_CADENCE` | 1.50 | cadence penalty for a vector with no trigger |
-| `MUL_FOLD_KEYS` | `[cadence_mult]` | product fold |
-| `MAX_FOLD_KEYS` | `ward_armor ward_defense ward_clock_speed ward_duration lifesteal slow_amount slow_duration shield shield_rearm execute_below` | defensive magnitudes fold by MAX, never SUM |
+| `MIN_COOLDOWN` / `MIN_CADENCE_FRACTION` | `0.05` / `0.12` | absolute & proportional cooldown floors |
+| `MAX_PROJECTILE_SPEED` | `960.0` | `60 × (PROJECTILE_RADIUS 4 + ENEMY_RADIUS 12)` |
+| `MAX_EXECUTE` / `MAX_HOMING` / `MAX_BURST` | `0.5` / `4.0` / `12` | finisher, turn-rate, and burst ceilings (`MAX_BURST == run.BURST_MAX`) |
+| `VECTOR_RADIUS_RANK` / `BARE_CADENCE` | `0.25` / `1.50` | vector radius scaling / triggerless vector cadence tax |
+| `MUL_FOLD_KEYS` | `[cadence_mult]` | product fold (`f >= 1` linear, `f < 1` geometric via `DetMath.powi`) |
+| `MAX_FOLD_KEYS` | `ward_* lifesteal slow_* shield shield_rearm execute_below` | defensive magnitudes fold by MAX |
 | `MULT_KEYS` | `attack -> [damage, corruption]`, `reach -> [radius, travel]` | global multipliers (no `haste`) |
 
-Everything else sums. `_rank_factor(f, rank)` scales `f >= 1` linearly (`1+(f-1)*rank`)
-and `f < 1` geometrically (`DetMath.powi(f, rank)`). A vector's `cooldown`/`travel` and
-`ward_duration`/`shield_rearm` never scale with rank. `validate(m)` checks `STAT_KEYS`,
-required tags (`corruption`/`slow`), `max_rank >= 1`, `cadence_mult >= 0.01`, slot
-ownership (`cooldown`/`execute_below`/`homing` on VECTOR; `cadence_mult` on TRIGGER;
-`burst` on TRIGGER/fused), and `cooldown >= MIN_COOLDOWN / MIN_CADENCE_FRACTION`.
+## `resolved_exploit.gd` & `player_stats.gd`
 
-## `resolved_exploit.gd` — flat combat struct
-
-`cadence_mult` is the **only** field defaulting to `1.0`. `pierce`, `chain_count`,
-`botnet_cap`, `orbit_count`, `burst`, `split_count` are untyped floats floored once
-by `Compiler.build` (`burst` also capped by `MAX_BURST = 12`). `travel`, `radius`,
-and `blast_radius` are separate fields. `tags: Dictionary` is a set (`StringName -> true`).
-`equals(o)` compares every scalar explicitly (including `knockback`, `slow_amount`,
-`slow_duration`, `orbit_count`, `burst`, `shield`, `shield_rearm`) plus `tags` as a
-order-independent set and `inert`.
-
-## `player_stats.gd` — player sheet (two separate namespaces)
-
+- `ResolvedExploit`: `cadence_mult` alone defaults to `1.0`; count stats accumulate as float and floor once;
+  `equals(o)` checks every scalar explicitly plus order-independent `tags` set and `inert`.
+- `PlayerStats` (two strict namespaces — sheet stats never reach `Compiler`):
 ```gdscript
-BASE      = { integrity:128.0, armor:0.0, defense:15.0, clock_speed:220.0, pickup_radius:80.0 }
-BASE_MULT = { attack:1.0, reach:1.0 }   # no haste — cadence belongs to TRIGGER
+BASE      = { integrity:128.0, armor:0.0, defense:15.0, clock_speed:220.0, pickup_radius:80.0,
+              xp_gain:1.0, crit_chance:0.08, crit_mult:1.75 }
+BASE_MULT = { attack:1.0, reach:1.0 }
 ARMOR_FLOOR = 0.2    DEFENSE_K = 60.0
-mitigate(incoming, armor, defense) -> maxf(incoming * ARMOR_FLOOR, incoming - maxf(0.0, armor)) * (1.0 - maxf(0.0, defense) / (maxf(0.0, defense) + DEFENSE_K))
 ```
-
-- `sheet(deltas)`: additive player stats read by `run.gd` directly; drops unknown keys.
-- `mults(deltas)`: converts `SaveGame` deltas (+0.40) into compiler absolutes (×1.40).
-  `maxf(0.0, ...)` guards against hostile `save.json` values (`defense == -60`).
+`mitigate()` clamps `maxf(0.0, armor)` and `maxf(0.0, defense)` against hostile `save.json` values.
 
 # Release / CI — `.github/workflows/release.yml`
 
 Trigger: `push` tags `v*` or `workflow_dispatch` (signing rehearsal without publish).
-
-| Job | Runner | Produces |
-|---|---|---|
-| `build` | ubuntu-latest | `ROOTKIT-$TAG-windows.zip`, `ROOTKIT-$TAG-linux.tar.gz` |
-| `macos` | macos-latest | `ROOTKIT-$TAG-macos.zip`, signed + notarised + stapled |
-| `feed` | ubuntu-latest | `latest.json` signed with `UPDATE_SIGN_KEY` via `tools/update_feed.sh <tag> --merge` |
-
-- `macos` job: installs Godot + templates, stamps `config/version`, aligns `xcode/sdk_name`,
-  clones `seanperkins/rootkit-macos-certs` (`MACOS_CERTS_DEPLOY_KEY`), imports `macos-signing.p12`
-  into temp keychain on the user search list, bundles `packaging/updater/macos.sh` into
-  `Contents/Resources/updater.sh` before `codesign --options runtime --timestamp`, notarises via
-  `notarytool` (`ASC_KEY_CONTENT`), staples, zips with `ditto -c -k --sequesterRsrc --keepParent`,
-  and cleans secrets/keychain `if: always()`.
-- `tools/configure_macos_ci.sh`: one-time vault setup re-wrapping Keychain `.p12` with OpenSSL 3.x
-  (`-legacy -macalg sha1`), verifying locally before pushing and setting the 4 repo secrets.
+- `build` (`ubuntu-latest`): imports project (`godot --headless --import`, packing `audio/music/*.ogg`), exports `ROOTKIT-$TAG-windows.zip` and `ROOTKIT-$TAG-linux.tar.gz` with updater helpers.
+- `macos` (`macos-latest`): installs Godot + templates, stamps `config/version`, aligns `xcode/sdk_name`, clones `seanperkins/rootkit-macos-certs`, imports `.p12` into temp user keychain, exports + bundles `Contents/Resources/updater.sh` before `codesign --options runtime --timestamp`, notarises via `notarytool`, staples, zips with `ditto -c -k --sequesterRsrc --keepParent`, cleans secrets `if: always()`.
+- `feed` (`ubuntu-latest`): signs archive SHA-256s into `latest.json` via `tools/update_feed.sh <tag> --merge`.
 
 ## Test runner — `tools/run_tests.sh`
 
-**66 suites + perf gate (`perf_milestone0`, unless `--fast`) = 67 headless runs** by default.
-Passing suite names runs only those. Real-UDP suites (`test_transport_loopback`, `test_relay`,
-`test_transport_punch`) require loopback UDP. `tools/probe_punch.gd` is manual (not in `SUITES`).
+**72 functional suites + perf gate (`perf_milestone0`, unless `--fast`) = 73 headless runs** by default.
+Real-UDP suites (`test_transport_loopback`, `test_relay`, `test_transport_punch`) require loopback UDP.
 Any `SCRIPT ERROR` or `Parse Error` on stderr fails the suite regardless of printed `PASS`.
