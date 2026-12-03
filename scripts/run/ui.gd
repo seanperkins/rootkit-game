@@ -21,6 +21,7 @@ var _build_dock: HBoxContainer
 var _hud: Control
 var _lbl_status: Label
 var _lbl_health: Label
+var _lbl_skill: Label
 var _lbl_centre: Label
 var _lbl_clock: Label
 var _lbl_alert: Label
@@ -31,6 +32,7 @@ var _lbl_build: Label
 var _lbl_version: Label
 var _dock_slots: Array = [] # [{panel, head, route, stats, inert_color}]
 var _last_hp_warn := -1
+var _last_skill_state := -1
 var _last_clock_warn := -1
 var _last_fps_warn := -1
 var _last_tally_text := ""
@@ -146,6 +148,12 @@ func _build() -> void:
 	health.position = Vector2(30, 43)
 	_hud.add_child(health)
 	_lbl_health = health
+	var skill := _mono(12)
+	skill.name = "Skill"
+	skill.position = Vector2(30, 150)
+	skill.add_theme_color_override("font_color", BADGE_CYAN)
+	_hud.add_child(skill)
+	_lbl_skill = skill
 
 	var centre := _mono(14)
 	centre.name = "Centre"
@@ -174,7 +182,7 @@ func _build() -> void:
 	_lbl_alert = alert
 
 	var objective_panel := PanelContainer.new()
-	objective_panel.position = Vector2(20, 160)
+	objective_panel.position = Vector2(20, 174)
 	objective_panel.add_theme_stylebox_override("panel", _panel(Color(0.15, 0.4, 0.46)))
 	_hud.add_child(objective_panel)
 	var objective := _mono(13)
@@ -504,6 +512,23 @@ func _refresh() -> void:
 		var hp_col := WARN if hp_warn == 1 else FG
 		_lbl_health.add_theme_color_override("font_color", hp_col)
 		_lbl_status.add_theme_color_override("font_color", hp_col)
+	var s_name: String = run.skill_name(ls)
+	var s_active: bool = run.skill_is_active(ls)
+	var s_cd: float = run.skill_cd_remaining(ls)
+	var skill_state := 2 if s_active else (0 if s_cd <= 0.0 else 1)
+	var skill_text: String
+	if s_active:
+		skill_text = "[SPACE/SHIFT] %s: ACTIVE" % s_name
+	elif s_cd <= 0.0:
+		skill_text = "[SPACE/SHIFT] %s: READY" % s_name
+	else:
+		skill_text = "[SPACE/SHIFT] %s: %.1fs" % [s_name, s_cd]
+	if _lbl_skill.text != skill_text:
+		_lbl_skill.text = skill_text
+	if skill_state != _last_skill_state:
+		_last_skill_state = skill_state
+		var scol := RARITY_EPIC_COLOR if skill_state == 2 else (BADGE_CYAN if skill_state == 0 else DIM)
+		_lbl_skill.add_theme_color_override("font_color", scol)
 
 	var banner := ""
 	# Name a live mini-boss — a set-piece the player does not notice arriving is

@@ -299,23 +299,23 @@ func _make_ready_row(v_id: StringName, t_id: StringName, p_id: StringName) -> Ex
 ## banish (single-slot replacement, seq bump, salvage rejected, fused allowed).
 func reroll_and_banish_over_lockstep() -> void:
 	var r: Node2D = await _run(1, 0, [{"draft_control": 1}])
-	_check("draft_control rank 1 grants 3 rerolls", r.offers.rerolls_left[0], 3)
+	_check("draft_control rank 1 + operator passive grants 4 rerolls", r.offers.rerolls_left[0], 4)
 	_check("draft_control rank 1 grants 2 banishes", r.offers.banishes_left[0], 2)
 	r._offer_cards(0)
 	var s0 := _seq(r, 0)
 	# Free reroll does NOT increment paid_rerolls and bumps seq.
 	_record(r, 0, Vector2.ZERO, OfferManager.CHOICE_REROLL, -1, s0)
 	_tick(r)
-	_check("free reroll consumed 1 charge", r.offers.rerolls_left[0], 2)
+	_check("free reroll consumed 1 charge", r.offers.rerolls_left[0], 3)
 	_check("free reroll did not increment paid_rerolls",
 		int(r.offers.open[0]["paid_rerolls"]), 0)
 	_check("free reroll bumped seq", _seq(r, 0), s0 + 1)
 	# Stale seq is rejected.
 	_record(r, 0, Vector2.ZERO, OfferManager.CHOICE_REROLL, -1, s0)
 	_tick(r)
-	_check("stale reroll did not consume charge", r.offers.rerolls_left[0], 2)
-	# Exhaust remaining 2 free rerolls.
-	for _i in 2:
+	_check("stale reroll did not consume charge", r.offers.rerolls_left[0], 3)
+	# Exhaust remaining 3 free rerolls.
+	for _i in 3:
 		_record(r, 0, Vector2.ZERO, OfferManager.CHOICE_REROLL, -1, _seq(r, 0))
 		_tick(r)
 	_check("free rerolls exhausted", r.offers.rerolls_left[0], 0)
@@ -606,7 +606,8 @@ func campaign_banking_protects_banked_salvage_from_paid_rerolls() -> void:
 ## Exact integer-twentieths XP accumulation from real shard pickups across
 ## differently upgraded co-op slots, plus _xp_rem snapshot round-trip.
 func coop_xp_integer_twentieths_and_remainder() -> void:
-	# Slot 0: overclock_xp rank 3 (+15% -> 23/20). Slot 1: rank 0 (20/20).
+	# Both slots default to operator (+10% xp_gain). Slot 0 also has overclock_xp
+	# rank 3 (+15% -> 25/20). Slot 1 has rank 0 (22/20).
 	var r: Node2D = await _run(2, 0, [{"overclock_xp": 3}, {"overclock_xp": 0}])
 	var copy: Node2D = await _run(2, 0, [{"overclock_xp": 3}, {"overclock_xp": 0}])
 	r.xp_needed = 10000
@@ -618,19 +619,19 @@ func coop_xp_integer_twentieths_and_remainder() -> void:
 		r.shards.spawn(r.player_pos[0], Vector2.ZERO, 1.0, 4.0, 0)
 	r._step3_rebuild()
 	r._step6_detect(DT)
-	_check("20 real shard pickups by rank-3 slot yield exact 23 XP", r.xp, 23)
+	_check("20 real shard pickups by rank-3 operator slot yield exact 25 XP", r.xp, 25)
 	_check("remainder returns to 0 after 20 pickups", r._xp_rem, 0)
-	# 1 pickup by slot 0 (+23/20 -> +1 XP, rem 3) and 1 by slot 1 (+20/20 -> +1 XP, rem 3).
+	# 1 pickup by slot 0 (+25/20 -> +1 XP, rem 5) and 1 by slot 1 (+22/20 -> +1 XP, rem 7).
 	r.shards.spawn(r.player_pos[0], Vector2.ZERO, 1.0, 4.0, 0)
 	r.shards.spawn(r.player_pos[1], Vector2.ZERO, 1.0, 4.0, 0)
 	r._step3_rebuild()
 	r._step6_detect(DT)
-	_check("mixed co-op pickups yield 25 XP", r.xp, 25)
-	_check("exact remainder is 3 twentieths", r._xp_rem, 3)
+	_check("mixed co-op pickups yield 27 XP", r.xp, 27)
+	_check("exact remainder is 7 twentieths", r._xp_rem, 7)
 	# Snapshot round-trip preserves _xp_rem.
 	var snap: PackedByteArray = r.serialize_state(r.tick)
 	_check_true("snapshot with non-zero _xp_rem restores", copy.restore_state(snap, r.tick))
-	_check("restored _xp_rem matches", copy._xp_rem, 3)
+	_check("restored _xp_rem matches", copy._xp_rem, 7)
 	_check("hashes agree with non-zero _xp_rem", copy._state_hash(), r._state_hash())
 	copy.free()
 	await _done(r, "coop_xp_integer_twentieths_and_remainder")

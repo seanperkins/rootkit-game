@@ -205,8 +205,8 @@ func offer_and_xp_invariants_are_validated() -> void:
 	stale_seq[0] = int(base_raw["fields"][idx_offers][0]["open"]["seq"]) + 2
 	_refused(r, "open seq behind candidate_seq", _mutated(r, "offers", "seq", stale_seq))
 	var bad_rr: PackedInt32Array = base_raw["fields"][idx_rerolls].duplicate()
-	bad_rr[0] = 8
-	_refused(r, "rerolls_left > 7", _mutated(r, "offers", "rerolls_left", bad_rr))
+	bad_rr[0] = 9
+	_refused(r, "rerolls_left > 8", _mutated(r, "offers", "rerolls_left", bad_rr))
 	var bad_bn: PackedInt32Array = base_raw["fields"][idx_banishes].duplicate()
 	bad_bn[0] = 8
 	_refused(r, "banishes_left > 7", _mutated(r, "offers", "banishes_left", bad_bn))
