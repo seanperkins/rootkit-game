@@ -7,6 +7,10 @@ extends Control
 ## the hub is just the six choices. Salvage banked by clearing a subnet is
 ## spent here, so the meta economy has somewhere to land.
 
+const MusicScript = preload("res://scripts/audio/music.gd")
+const SfxScript = preload("res://scripts/audio/sfx.gd")
+const BusFxScript = preload("res://scripts/audio/bus_fx.gd")
+
 const FG := Color(0.55, 1.0, 0.72)
 ## How many still-locked modules the shop lists before summarising the rest.
 const UNLOCK_ROWS := 2
@@ -92,8 +96,27 @@ var _update_quit_btn: Button
 var _update_move_btn: Button
 var _session: NetworkSession = null
 var _transport: Transport = null
+var _menu_music: AudioStreamPlayer
+var _ui_sfx: Node
+var _ui_ready := false
 
 func _ready() -> void:
+	BusFxScript.ensure_all()
+	BusFxScript.set_music_cutoff(BusFxScript.MUSIC_CUTOFF_OPEN)
+	MusicScript.apply_volume(float(SaveGame.prefs().get("volume_music", 0.5)))
+
+	_ui_sfx = SfxScript.new()
+	add_child(_ui_sfx)
+
+	_menu_music = AudioStreamPlayer.new()
+	_menu_music.bus = MusicScript.BUS
+	var ambient := MusicScript.load_stem("res://audio/music/hub_ambient.ogg")
+	if ambient != null:
+		_menu_music.stream = ambient
+	add_child(_menu_music)
+	if _menu_music.stream != null:
+		_menu_music.play()
+
 	theme = TerminalStyle.build_theme()
 	set_anchors_preset(Control.PRESET_FULL_RECT)
 	var bg := ColorRect.new()
@@ -134,6 +157,7 @@ func _ready() -> void:
 			updater.begin_check()
 
 	_refresh()
+	_ui_ready = true
 
 ## The hub: a centred column of the six entries. Continue Run is disabled until
 ## mid-run state can actually be saved — sessions are seeded and deterministic,
@@ -142,10 +166,31 @@ func _ready() -> void:
 var _program_select: OptionButton
 var _program_detail: Label
 
+func _play_ui(id: String) -> void:
+	if _ui_sfx != null:
+		_ui_sfx.play_ui(id)
+
+func _wire_button_sfx(btn: BaseButton, include_click: bool = true) -> void:
+	if btn == null:
+		return
+	btn.focus_entered.connect(func() -> void:
+		if _ui_ready:
+			_play_ui("ui_hover"))
+	btn.mouse_entered.connect(func() -> void:
+		if _ui_ready and not btn.disabled:
+			_play_ui("ui_hover"))
+	if include_click:
+		btn.pressed.connect(func() -> void: _play_ui("ui_click"))
+
+func _stop_menu_music() -> void:
+	if _menu_music != null and _menu_music.playing:
+		_menu_music.stop()
+
 func _select_program(index: int) -> void:
 	SaveGame.set_string_pref("program", ProgramTable.IDS[index])
 	SaveGame.save_state()
 	_program_detail.text = ProgramTable.DETAILS[index]
+	_play_ui("ui_click")
 
 func _build_hub() -> void:
 	var centre := CenterContainer.new()
@@ -168,6 +213,7 @@ func _build_hub() -> void:
 	var pi := ProgramTable.index(SaveGame.string_pref("program"))
 	_program_select.select(pi)
 	_program_select.item_selected.connect(_select_program)
+	_wire_button_sfx(_program_select)
 	_hub.add_child(_program_select)
 	_program_detail = _label(ProgramTable.DETAILS[pi], 14, FG)
 	_hub.add_child(_program_detail)
@@ -178,10 +224,12 @@ func _build_hub() -> void:
 	_turbo_btn = Button.new()
 	_turbo_btn.custom_minimum_size = Vector2(185, 34)
 	_turbo_btn.pressed.connect(_toggle_turbo)
+	_wire_button_sfx(_turbo_btn)
 	mode_row.add_child(_turbo_btn)
 	_sec_btn = Button.new()
 	_sec_btn.custom_minimum_size = Vector2(185, 34)
 	_sec_btn.pressed.connect(_cycle_security)
+	_wire_button_sfx(_sec_btn)
 	mode_row.add_child(_sec_btn)
 
 	_start_btn = _menu_button("start new run")
@@ -280,6 +328,7 @@ func _build_shop_page() -> void:
 		var buy := Button.new()
 		buy.custom_minimum_size = Vector2(150, 30)
 		buy.pressed.connect(_buy.bind(b[0]))
+		_wire_button_sfx(buy, false)
 		row.add_child(name_l)
 		row.add_child(desc_l)
 		row.add_child(buy)
@@ -337,21 +386,25 @@ func _build_link_page() -> void:
 	_host_btn.text = "  host  "
 	_host_btn.custom_minimum_size = Vector2(120, 34)
 	_host_btn.pressed.connect(_host)
+	_wire_button_sfx(_host_btn)
 	row.add_child(_host_btn)
 	_host_lan_btn = Button.new()
 	_host_lan_btn.text = "  host LAN  "
 	_host_lan_btn.custom_minimum_size = Vector2(120, 34)
 	_host_lan_btn.pressed.connect(_host_lan)
+	_wire_button_sfx(_host_lan_btn)
 	row.add_child(_host_lan_btn)
 	_join_btn = Button.new()
 	_join_btn.text = "  join  "
 	_join_btn.custom_minimum_size = Vector2(120, 34)
 	_join_btn.pressed.connect(_join)
+	_wire_button_sfx(_join_btn)
 	row.add_child(_join_btn)
 	_leave_btn = Button.new()
 	_leave_btn.text = "  leave  "
 	_leave_btn.custom_minimum_size = Vector2(120, 34)
 	_leave_btn.pressed.connect(_leave)
+	_wire_button_sfx(_leave_btn)
 	_leave_btn.disabled = true
 	row.add_child(_leave_btn)
 
@@ -374,6 +427,7 @@ func _build_link_page() -> void:
 	_copy_btn.custom_minimum_size = Vector2(120, 30)
 	_copy_btn.visible = false
 	_copy_btn.pressed.connect(func(): DisplayServer.clipboard_set(_transport.code if _transport != null else ""))
+	_wire_button_sfx(_copy_btn)
 	_link.add_child(_copy_btn)
 
 	# Lobby run modifiers: host sets Turbo and Security Level before START;
@@ -384,10 +438,12 @@ func _build_link_page() -> void:
 	_link_turbo_btn = Button.new()
 	_link_turbo_btn.custom_minimum_size = Vector2(185, 32)
 	_link_turbo_btn.pressed.connect(_toggle_turbo)
+	_wire_button_sfx(_link_turbo_btn)
 	link_mode_row.add_child(_link_turbo_btn)
 	_link_sec_btn = Button.new()
 	_link_sec_btn.custom_minimum_size = Vector2(185, 32)
 	_link_sec_btn.pressed.connect(_cycle_security)
+	_wire_button_sfx(_link_sec_btn)
 	link_mode_row.add_child(_link_sec_btn)
 
 	# The lobby's own start, for a host about to go; solo runs start from the
@@ -427,6 +483,7 @@ func _build_codex_overlay() -> void:
 	_codex_back_btn.text = "  back  "
 	_codex_back_btn.custom_minimum_size = Vector2(140, 34)
 	_codex_back_btn.pressed.connect(_close_codex)
+	_wire_button_sfx(_codex_back_btn)
 	header.add_child(_codex_back_btn)
 
 	var scroll := ScrollContainer.new()
@@ -544,21 +601,25 @@ func _build_update_modal() -> void:
 	_update_now_btn.text = "  install & restart  "
 	_update_now_btn.custom_minimum_size = Vector2(170, 36)
 	_update_now_btn.pressed.connect(_install_now)
+	_wire_button_sfx(_update_now_btn)
 	row.add_child(_update_now_btn)
 	_update_quit_btn = Button.new()
 	_update_quit_btn.text = "  apply on quit  "
 	_update_quit_btn.custom_minimum_size = Vector2(150, 36)
 	_update_quit_btn.pressed.connect(_install_on_quit)
+	_wire_button_sfx(_update_quit_btn)
 	row.add_child(_update_quit_btn)
 	_update_move_btn = Button.new()
 	_update_move_btn.text = "  move to /Applications  "
 	_update_move_btn.custom_minimum_size = Vector2(200, 36)
 	_update_move_btn.pressed.connect(_move_to_applications)
+	_wire_button_sfx(_update_move_btn)
 	row.add_child(_update_move_btn)
 	var later := Button.new()
 	later.text = "  not now  "
 	later.custom_minimum_size = Vector2(120, 36)
 	later.pressed.connect(func() -> void: _update_modal.visible = false)
+	_wire_button_sfx(later)
 	row.add_child(later)
 
 ## Page switching: one page visible at a time, the hub otherwise. The back
@@ -592,6 +653,7 @@ func _menu_button(text: String) -> Button:
 	b.text = "  %s  " % text
 	b.custom_minimum_size = Vector2(380, 40)
 	b.add_theme_font_size_override("font_size", 16)
+	_wire_button_sfx(b)
 	return b
 
 func _selected_turbo() -> bool:
@@ -991,6 +1053,7 @@ func _refresh_players() -> void:
 ## The transport is reparented, not recreated: the same ENet peers carry the
 ## lobby and the game.
 func _launch_session() -> void:
+	_stop_menu_music()
 	var run: Node2D = load("res://scenes/run.tscn").instantiate()
 	run.configure_session(_session)
 	remove_child(_transport)
@@ -1007,6 +1070,7 @@ func _launch_session() -> void:
 		queue_free()
 
 func _exit_tree() -> void:
+	_stop_menu_music()
 	if _transport != null:
 		_transport.close()
 
@@ -1079,13 +1143,17 @@ func _pips(n: int) -> String:
 	return "[" + "#".repeat(n) + ".".repeat(SaveGame.BUFF_MAX - n) + "]"
 
 func _buy(id: StringName) -> void:
-	SaveGame.buy(id)
+	if SaveGame.buy(id):
+		_play_ui("ui_buy")
+	else:
+		_play_ui("ui_error")
 	_refresh()
 
 ## Start: solo when no link is open; as host, freeze the roster, send START
 ## to every peer and go; as client, nothing — the host starts.
 func _start() -> void:
 	if _transport == null or _session == null:
+		_stop_menu_music()
 		var solo := NetworkSession.create(_solo_descriptor(), 0, NetworkSession.Role.SOLO)
 		var run: Node2D = load("res://scenes/run.tscn").instantiate()
 		run.configure_session(solo)

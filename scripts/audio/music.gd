@@ -1,22 +1,18 @@
 extends Node
 
-## Generative music. No assets, no loops — the arrangement IS the game state.
+## Adaptive darksynth music player + beat-quantized ensemble voices.
 ##
-## There is no track to play and no stems to cross-fade. A beat clock runs, and
-## on each eighth note this node asks `run.threat()` what is happening and
-## decides what, if anything, to sound. Pressure adds layers and tempo; a boss
-## adds a dissonant pedal; the walk to the gate strips it back to a pulse. The
-## player never hears a transition because there is nothing to transition
-## between.
-##
-## Same Synth as the SFX, so this stays inside the no-assets rule, and the SFX
-## step through the same scale — a pickup or a hit lands ON a chord tone rather
-## than beside it. Game-audio writing is blunt about this: dissonance between a
-## frequent effect and the music reads as irritation the player cannot name.
+## Plays phase-locked 44.1 kHz stereo Ogg Vorbis stems (120 BPM, A Phrygian)
+## routed through BusFx (`Music` bus reverb + pause/card-draft LPF ducking),
+## crossfading the high-energy and boss layers against `run.threat()` and
+## `run.boss_present()` while preserving playback position across subnet swaps.
+## Falls back cleanly to the procedural Synth bed if any stem is unavailable.
 ##
 ## Direction of coupling matters. This node polls `run`; `run` never references
 ## this node. Same rule the Sfx node follows, for the same reason — the tick
 ## stays reachable headless.
+
+const BusFxScript = preload("res://scripts/audio/bus_fx.gd")
 
 const BUS := "Music"
 
@@ -31,10 +27,27 @@ const PROGRESSION := [0, 0, 5, 4]
 
 const BPM_CALM := 88.0
 const BPM_HOT := 124.0
+const BPM_STEMS := 120.0
+const STEM_LOOP_SEC := 16.0
 
 ## Eighth notes.
 const STEPS_PER_BAR := 8
 const VOICES := 8
+
+const STEM_DIR := "res://audio/music/"
+const STEM_KEYS := [
+	"hub_ambient",
+	"subnet1_base", "subnet1_high",
+	"subnet2_base", "subnet2_high",
+	"subnet3_base", "subnet3_high",
+	"boss_layer",
+]
+const RUN_STEM_KEYS := [
+	"subnet1_base", "subnet1_high",
+	"subnet2_base", "subnet2_high",
+	"subnet3_base", "subnet3_high",
+	"boss_layer",
+]
 
 var run: Node2D:
 	set(value):
@@ -57,6 +70,15 @@ var _tick: AudioStreamWAV
 var _players: Array[AudioStreamPlayer] = []
 var _next := 0
 
+var _stem_base: AudioStreamPlayer
+var _stem_high: AudioStreamPlayer
+var _stem_boss: AudioStreamPlayer
+var _active_subnet := 0
+var _stems_started := false
+var _stem_high_gain := 0.0
+var _stem_boss_gain := 0.0
+var _cutoff_hz := BusFxScript.MUSIC_CUTOFF_OPEN
+
 var _clock := 0.0
 var _step := 0
 var _bpm := BPM_CALM
@@ -67,15 +89,47 @@ var _threat := 0.0
 var _bar_threat := 0.0
 var _rng := RandomNumberGenerator.new()
 
+static var _stems_cache: Dictionary = {}
+static var _stems_loaded := false
+
 static func ensure_bus() -> int:
-	var idx := AudioServer.get_bus_index(BUS)
-	if idx >= 0:
-		return idx
-	AudioServer.add_bus()
-	idx = AudioServer.bus_count - 1
-	AudioServer.set_bus_name(idx, BUS)
-	AudioServer.set_bus_send(idx, "Master")
-	return idx
+	BusFxScript.ensure_all()
+	return AudioServer.get_bus_index(BUS)
+
+static func load_stem(path: String) -> AudioStreamOggVorbis:
+	var key := path.get_file().get_basename()
+	if _stems_cache.has(key):
+		return _stems_cache[key]
+	var stream: AudioStreamOggVorbis = null
+	if ResourceLoader.exists(path):
+		var loaded := load(path)
+		if loaded is AudioStreamOggVorbis:
+			stream = loaded
+	if stream == null and FileAccess.file_exists(path):
+		stream = AudioStreamOggVorbis.load_from_file(path)
+	if stream != null:
+		stream.loop = true
+		if key in STEM_KEYS:
+			_stems_cache[key] = stream
+	return stream
+
+static func _ensure_stems_cache() -> void:
+	if _stems_loaded:
+		return
+	_stems_loaded = true
+	for key in STEM_KEYS:
+		load_stem(STEM_DIR + key + ".ogg")
+
+static func _gain_to_db(gain: float) -> float:
+	if gain < 0.001:
+		return -60.0
+	return linear_to_db(maxf(gain, 0.0001))
+
+func _has_stems() -> bool:
+	for key in RUN_STEM_KEYS:
+		if not _stems_cache.has(key) or _stems_cache[key] == null:
+			return false
+	return true
 
 static func apply_volume(linear: float) -> void:
 	var idx := AudioServer.get_bus_index(BUS)
@@ -110,6 +164,23 @@ static var _streams_cache: Dictionary = {}
 func _ready() -> void:
 	_rng.randomize()
 	ensure_bus()
+	BusFxScript.set_music_cutoff(BusFxScript.MUSIC_CUTOFF_OPEN)
+	_cutoff_hz = BusFxScript.MUSIC_CUTOFF_OPEN
+	_ensure_stems_cache()
+
+	_stem_base = AudioStreamPlayer.new()
+	_stem_base.bus = BUS
+	_stem_base.volume_db = 0.0
+	add_child(_stem_base)
+	_stem_high = AudioStreamPlayer.new()
+	_stem_high.bus = BUS
+	_stem_high.volume_db = -60.0
+	add_child(_stem_high)
+	_stem_boss = AudioStreamPlayer.new()
+	_stem_boss.bus = BUS
+	_stem_boss.volume_db = -60.0
+	add_child(_stem_boss)
+
 	if _streams_cache.is_empty():
 		var c_bass: Array[AudioStreamWAV] = []
 		var c_arp: Array[AudioStreamWAV] = []
@@ -157,6 +228,9 @@ func _ready() -> void:
 	apply_volume(float(SaveGame.prefs().get("volume_music", 0.5)))
 	_discard_ensemble()
 	_ensemble_allowed = ensemble_allowed()
+	_bpm = BPM_STEMS if _has_stems() else BPM_CALM
+	if _has_stems() and is_instance_valid(run) and run.alive and not run.won and not run._session.ended:
+		_sync_stems(0.0)
 
 func _play(stream: AudioStreamWAV, pitch: float = 1.0) -> void:
 	if stream == null:
@@ -166,6 +240,51 @@ func _play(stream: AudioStreamWAV, pitch: float = 1.0) -> void:
 	p.stream = stream
 	p.pitch_scale = pitch
 	p.play()
+
+func _sync_stems(udt: float) -> void:
+	if not _has_stems() or not is_instance_valid(run):
+		return
+	var target_sub := clampi(int(run.subnet), 1, 3)
+	if not _stems_started:
+		_active_subnet = target_sub
+		_stem_base.stream = _stems_cache["subnet%d_base" % target_sub]
+		_stem_high.stream = _stems_cache["subnet%d_high" % target_sub]
+		_stem_boss.stream = _stems_cache["boss_layer"]
+		_stem_base.volume_db = 0.0
+		_stem_high.volume_db = _gain_to_db(_stem_high_gain)
+		_stem_boss.volume_db = _gain_to_db(_stem_boss_gain)
+		_stem_base.play(0.0)
+		_stem_high.play(0.0)
+		_stem_boss.play(0.0)
+		_stems_started = true
+	elif target_sub != _active_subnet:
+		var pos := fposmod(_stem_base.get_playback_position(), STEM_LOOP_SEC)
+		_active_subnet = target_sub
+		_stem_base.stream = _stems_cache["subnet%d_base" % target_sub]
+		_stem_high.stream = _stems_cache["subnet%d_high" % target_sub]
+		_stem_base.play(pos)
+		_stem_high.play(pos)
+		if not _stem_boss.playing:
+			_stem_boss.play(pos)
+
+	var high_target := 0.0
+	if run.phase == run.Phase.FIGHTING:
+		high_target = clampf((_threat - 0.25) / 0.50, 0.0, 1.0)
+	_stem_high_gain = lerpf(_stem_high_gain, high_target, minf(udt * 2.5, 1.0))
+	_stem_high.volume_db = _gain_to_db(_stem_high_gain)
+
+	var boss_target := 1.0 if run.boss_present() else 0.0
+	_stem_boss_gain = lerpf(_stem_boss_gain, boss_target, minf(udt * 2.0, 1.0))
+	_stem_boss.volume_db = _gain_to_db(_stem_boss_gain)
+
+func _stop_stems() -> void:
+	if _stem_base != null and _stem_base.playing:
+		_stem_base.stop()
+	if _stem_high != null and _stem_high.playing:
+		_stem_high.stop()
+	if _stem_boss != null and _stem_boss.playing:
+		_stem_boss.stop()
+	_stems_started = false
 
 func _process(dt: float) -> void:
 	_sync_ensemble()
@@ -181,7 +300,16 @@ func _process(dt: float) -> void:
 	# Silence rather than a sad cadence: the run summary is the beat, and music
 	# under it would be scoring a defeat the player already feels.
 	if not run.alive or run.won or run._session.ended:
+		_stop_stems()
 		return
+
+	var ducked: bool = run.paused or run.user_paused
+	var cutoff_target := BusFxScript.MUSIC_CUTOFF_DUCKED if ducked else BusFxScript.MUSIC_CUTOFF_OPEN
+	_cutoff_hz = lerpf(_cutoff_hz, cutoff_target, minf(udt * 8.0, 1.0))
+	BusFxScript.set_music_cutoff(_cutoff_hz)
+
+	if _has_stems():
+		_sync_stems(udt)
 
 	_clock += udt
 	var spb := 60.0 / _bpm * 0.5
@@ -201,7 +329,7 @@ func _on_step() -> void:
 		# Sampled once a bar. Tempo included — a continuously-lerped BPM
 		# audibly warbles.
 		_bar_threat = _threat
-		_bpm = lerpf(BPM_CALM, BPM_HOT, _bar_threat)
+		_bpm = BPM_STEMS if _has_stems() else lerpf(BPM_CALM, BPM_HOT, _bar_threat)
 
 	var bar := (_step / STEPS_PER_BAR) % PROGRESSION.size()
 	var root: int = PROGRESSION[bar]
@@ -214,33 +342,34 @@ func _on_step() -> void:
 			player.pitch_scale = voice_pitch(index, root)
 			player.play()
 
-	# BASS — always. This is the layer that makes it music rather than an
-	# effects bed, so it plays at zero threat too.
-	if in_bar == 0:
-		_play(_bass[root % _bass.size()])
+	if not _has_stems():
+		# BASS — always. This is the layer that makes it music rather than an
+		# effects bed, so it plays at zero threat too.
+		if in_bar == 0:
+			_play(_bass[root % _bass.size()])
 
-	# PULSE — the heartbeat. Quarter notes, in from the first sign of pressure.
-	if _bar_threat > 0.12 and in_bar % 2 == 0:
-		_play(_tick, 1.0 if in_bar == 0 else 0.92)
+		# PULSE — the heartbeat. Quarter notes, in from the first sign of pressure.
+		if _bar_threat > 0.12 and in_bar % 2 == 0:
+			_play(_tick, 1.0 if in_bar == 0 else 0.92)
 
-	# OFFBEAT — doubles the pulse once things are busy.
-	if _bar_threat > 0.55 and in_bar % 2 == 1:
-		_play(_tick, 0.84)
+		# OFFBEAT — doubles the pulse once things are busy.
+		if _bar_threat > 0.55 and in_bar % 2 == 1:
+			_play(_tick, 0.84)
 
-	# ARP — the melodic layer, and the clearest signal that a wave is on you.
-	# Density rises with threat rather than switching on: at 0.4 it is every
-	# fourth eighth, at 1.0 it is every one.
-	if _bar_threat > 0.32:
-		var every: int = 4 if _bar_threat < 0.55 else (2 if _bar_threat < 0.8 else 1)
-		if in_bar % every == 0:
-			var d: int = root + [0, 2, 4, 2, 5, 4, 2, 0][in_bar]
-			_play(_arp[d % _arp.size()],
-				1.0 if _rng.randf() > 0.2 else 2.0)
+		# ARP — the melodic layer, and the clearest signal that a wave is on you.
+		# Density rises with threat rather than switching on: at 0.4 it is every
+		# fourth eighth, at 1.0 it is every one.
+		if _bar_threat > 0.32:
+			var every: int = 4 if _bar_threat < 0.55 else (2 if _bar_threat < 0.8 else 1)
+			if in_bar % every == 0:
+				var d: int = root + [0, 2, 4, 2, 5, 4, 2, 0][in_bar]
+				_play(_arp[d % _arp.size()],
+					1.0 if _rng.randf() > 0.2 else 2.0)
 
-	# PEDAL — a tritone against the root, held under a boss fight. Outside the
-	# scale on purpose: it is the arrangement saying something is wrong.
-	if run.boss_present() and in_bar == 0:
-		_play(_pedal[_rng.randi() % _pedal.size()])
+		# PEDAL — a tritone against the root, held under a boss fight. Outside the
+		# scale on purpose: it is the arrangement saying something is wrong.
+		if run.boss_present() and in_bar == 0:
+			_play(_pedal[_rng.randi() % _pedal.size()])
 
 	_step += 1
 
@@ -261,6 +390,8 @@ func _sync_ensemble() -> void:
 	_ensemble_allowed = allowed
 
 func _exit_tree() -> void:
+	_stop_stems()
+	BusFxScript.set_music_cutoff(BusFxScript.MUSIC_CUTOFF_OPEN)
 	_discard_ensemble()
 	var keep: Array[WeakRef] = []
 	for listener in _listeners:
