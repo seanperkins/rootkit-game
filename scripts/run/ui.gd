@@ -37,9 +37,10 @@ var _last_clock_warn := -1
 var _last_fps_warn := -1
 var _last_tally_text := ""
 var _last_chrome_alert := false
-var _last_alert_gold := false
+var _last_alert_color := WARN
 var _fusion_alert_text := ""
 var _fusion_alert_left := 0.0
+var _fusion_alert_color := RANK
 var _overlay: Control
 ## The card PanelContainers, so the SELECTED one can be lit. The card is the
 ## module; the row inside it is only where that module goes, so highlighting a
@@ -82,6 +83,7 @@ var _on_decline := false
 var _route_screen := false
 var _route_status: Label
 var _end: Control
+var _end_button: Button
 
 func bind(r: Node2D) -> void:
 	run = r
@@ -89,6 +91,8 @@ func bind(r: Node2D) -> void:
 	run.level_up_offered.connect(_on_cards)
 	run.fusion_offered.connect(_on_fusion)
 	run.fusion_compiled.connect(_on_fusion_compiled)
+	run.chest_opened.connect(_on_chest_opened)
+	run.theatre_alert.connect(_on_theatre_alert)
 	run.route_offered.connect(_on_route)
 	run.offer_waiting.connect(_on_waiting)
 	run.run_ended.connect(_on_end)
@@ -454,36 +458,63 @@ func _build() -> void:
 	escrim.set_anchors_preset(Control.PRESET_FULL_RECT)
 	escrim.color = Color(0, 0, 0, 0.86)
 	_end.add_child(escrim)
-	# 15, not 24: the summary is fourteen rows plus the build, and at 24 it ran
-	# off the bottom of a 720px viewport.
-	var etext := _mono(15)
+	# 13px monospace keeps summary + 5 build lines + 5-row DPS telemetry table
+	# comfortably above the bottom-anchored Disconnect button inside 1280x720.
+	var etext := _mono(13)
 	etext.name = "Text"
-	etext.position = Vector2(60, 90)
+	etext.position = Vector2(60, 36)
 	_end.add_child(etext)
 	var again := Button.new()
+	again.name = "Disconnect"
 	again.text = "disconnect  ->  shell   [R]"
-	again.position = Vector2(60, 470)
+	again.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	again.offset_left = 60
+	again.offset_top = -76
+	again.offset_right = 340
+	again.offset_bottom = -40
 	again.custom_minimum_size = Vector2(280, 36)
 	_end.add_child(again)
 	again.pressed.connect(_restart)
+	_end_button = again
+
+func _mode_tags() -> PackedStringArray:
+	var tags := PackedStringArray()
+	if run != null:
+		if run.security_level > 0:
+			tags.append("SEC %d" % run.security_level)
+		if run.turbo_mode:
+			tags.append("TURBO")
+	return tags
+
+func _compass_bearing(from: Vector2, to: Vector2) -> String:
+	var heading: Vector2 = run.to_iso(to - from)
+	return ("N" if heading.y < -40 else "S" if heading.y > 40 else "") \
+		+ ("E" if heading.x > 40 else "W" if heading.x < -40 else "")
 
 func _refresh() -> void:
 	if run != null:
 		var text: String = run.program_name(run.view_slot)
 		text += " / " + (RouteTable.NAMES[run.route_active] if run.route_active >= 0 else "ENTRY NETWORK")
+		var mode_tags := _mode_tags()
+		if not mode_tags.is_empty():
+			text += " / " + " / ".join(mode_tags)
 		if run.phase == run.Phase.FIGHTING and not run.director.boss_spawned:
 			if run.ops_state == 0:
 				text += "\nOPTIONAL JOB / scanning network..."
 			else:
 				var distance: int = int(run.player_pos[run.view_slot].distance_to(run.ops_pos))
-				var heading: Vector2 = run.to_iso(run.ops_pos - run.player_pos[run.view_slot])
-				var bearing := ("N" if heading.y < -40 else "S" if heading.y > 40 else "") + ("E" if heading.x > 40 else "W" if heading.x < -40 else "")
+				var bearing := _compass_bearing(run.player_pos[run.view_slot], run.ops_pos)
 				text += "\n%s / %dm %s" % [run.OPS_NAMES[run.subnet - 1], distance, bearing]
 				if run.ops_state == 1:
 					text += "\n%s / %d%% / %d linked" % ["Escort node" if run.subnet == 3 else "Hold marked zone", int(run.ops_progress / 12.0 * 100.0), run._ops_near(run.ops_pos, run.OPS_RADIUS).size()]
 					text += "\n" + ["Reward: rank upgrade + 75 salvage", "Reward: shield / pulse + 75 salvage", "Reward: rank upgrade / heal + 75 salvage"][run.subnet - 1]
 				else:
 					text += "\n" + ("ONLINE / stay nearby to link defenses" if run.subnet == 2 else "COMPLETE / rewards acquired")
+		var cpos: Vector2 = run.active_courier_pos()
+		if is_finite(cpos.x) and is_finite(cpos.y):
+			var cdist: int = int(run.player_pos[run.local_slot].distance_to(cpos))
+			var cdir := _compass_bearing(run.player_pos[run.local_slot], cpos)
+			text += ("\nCOURIER %s %dm" % [cdir, cdist]) if not cdir.is_empty() else ("\nCOURIER %dm" % cdist)
 		if _lbl_objective.text != text:
 			_lbl_objective.text = text
 	if run == null:
@@ -561,12 +592,13 @@ func _refresh() -> void:
 	if clock_warn != _last_clock_warn:
 		_last_clock_warn = clock_warn
 		_lbl_clock.add_theme_color_override("font_color", WARN if clock_warn == 1 else FG)
-	var alert_gold := _fusion_alert_left > 0.0 and not _fusion_alert_text.is_empty()
-	if alert_gold:
+	var has_brief := _fusion_alert_left > 0.0 and not _fusion_alert_text.is_empty()
+	if has_brief:
 		banner = _fusion_alert_text
-	if alert_gold != _last_alert_gold:
-		_last_alert_gold = alert_gold
-		_lbl_alert.add_theme_color_override("font_color", RANK if alert_gold else WARN)
+	var alert_color := _fusion_alert_color if has_brief else WARN
+	if alert_color != _last_alert_color:
+		_last_alert_color = alert_color
+		_lbl_alert.add_theme_color_override("font_color", alert_color)
 	if _lbl_alert.text != banner:
 		_lbl_alert.text = banner
 	var alert_now := banner != ""
@@ -878,10 +910,35 @@ var _net_prev_stall: Dictionary = {}
 ## it, computed from _net_prev_stall deltas.
 var _net_slot_stall: Dictionary = {}
 
-func _on_fusion_compiled(display_name: String) -> void:
-	_fusion_alert_text = "FUSION COMPILED: %s" % display_name
-	_fusion_alert_left = FUSION_ALERT_SECONDS
+func _dps_bar(dmg: float, max_dmg: float, width: int = 10) -> String:
+	var filled := 0
+	if max_dmg > 0.0 and dmg > 0.0:
+		filled = clampi(roundi(dmg / max_dmg * float(width)), 1, width)
+	return "█".repeat(filled) + "░".repeat(width - filled)
+
+func _show_brief_alert(text: String, color: Color = RANK, duration: float = FUSION_ALERT_SECONDS) -> void:
+	if text.is_empty():
+		return
+	_fusion_alert_text = text
+	_fusion_alert_color = color
+	_fusion_alert_left = duration
 	_refresh()
+
+func _on_fusion_compiled(display_name: String) -> void:
+	_show_brief_alert("FUSION COMPILED: %s" % display_name, RANK)
+
+func _on_chest_opened(summary: String) -> void:
+	var msg := summary.strip_edges()
+	if msg.is_empty():
+		msg = "CACHE CRACKED"
+	_show_brief_alert(msg, RANK)
+
+func _on_theatre_alert(message: String) -> void:
+	var msg := message.strip_edges()
+	if msg.is_empty():
+		return
+	var col := RANK if msg.contains("INTERCEPTED") else (BADGE_CYAN if msg.contains("COURIER") else WARN)
+	_show_brief_alert(msg, col)
 
 func _set_decline_base(base: String) -> void:
 	if _decline == null:
@@ -1490,8 +1547,12 @@ func _on_end(won: bool, salvage: int) -> void:
 	if run != null:
 		run.user_paused = false
 	var t: Label = _end.get_node("Text")
-	var elapsed: float = SpawnDirector.SUBNET_SECONDS - run.time_left()
+	var sub_limit: float = SessionRules.TURBO_SUBNET_SECONDS if run.turbo_mode else SpawnDirector.SUBNET_SECONDS
+	var elapsed: float = maxf(0.0, sub_limit - run.time_left())
 	var head := "  CORE BREACHED" if won else "  PROCESS TERMINATED"
+	var mode_tags := _mode_tags()
+	if not mode_tags.is_empty():
+		head += "   [%s]" % " / ".join(mode_tags)
 	var rows := [
 		"",
 		"  outcome        %s" % ("ICE terminated" if won else
@@ -1515,6 +1576,23 @@ func _on_end(won: bool, salvage: int) -> void:
 	else:
 		for line in bl:
 			rows.append("    " + line)
+	var report: Array = run.exploit_report(run.local_slot)
+	if not report.is_empty():
+		var max_dmg := 0.0
+		for entry in report:
+			max_dmg = maxf(max_dmg, float(entry.get("damage", 0.0)))
+		rows.append("")
+		rows.append("  exploit breakdown")
+		rows.append("    %-21s  %-10s  %8s  %10s  %6s  %5s" % [
+			"EXPLOIT", "SHARE", "DMG", "DPS", "K", "F"])
+		for entry in report:
+			var ename := "%s R%d" % [String(entry.get("name", "?")), int(entry.get("rank", 1))]
+			var dmg := float(entry.get("damage", 0.0))
+			var dps := float(entry.get("dps", 0.0))
+			var k := int(entry.get("kills", 0))
+			var fl := int(entry.get("flips", 0))
+			rows.append("    %-21s  %s  %8d  %8.1f/s  %5dK  %4dF" % [
+				ename, _dps_bar(dmg, max_dmg, 10), roundi(dmg), dps, k, fl])
 	t.text = head + "\n" + "\n".join(rows)
 	t.add_theme_color_override("font_color", FG if won else WARN)
 	_end.visible = true

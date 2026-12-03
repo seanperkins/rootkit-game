@@ -17,7 +17,10 @@ const CASES := ["the_blocks_exist_and_populate", "integrity_warns_proportionally
 	"abandon_from_the_pause_menu_ends_a_solo_run",
 	"the_version_tag_lights_up_when_an_update_is_pending",
 	"full_build_and_recovery_fit_the_viewport",
-	"fusion_compiled_shows_brief_alert_banner"]
+	"fusion_compiled_shows_brief_alert_banner",
+	"chest_and_theatre_alerts_display_and_restore_permanent_banner",
+	"objective_shows_mode_tags_and_live_courier_direction",
+	"end_screen_renders_exploit_dps_breakdown_and_fits_viewport"]
 
 func _initialize() -> void:
 	print("ROOTKIT — hud\n")
@@ -35,6 +38,9 @@ func _initialize() -> void:
 	await the_version_tag_lights_up_when_an_update_is_pending()
 	await full_build_and_recovery_fit_the_viewport()
 	await fusion_compiled_shows_brief_alert_banner()
+	await chest_and_theatre_alerts_display_and_restore_permanent_banner()
+	await objective_shows_mode_tags_and_live_courier_direction()
+	await end_screen_renders_exploit_dps_breakdown_and_fits_viewport()
 	print("")
 	for c in CASES:
 		if not finished.has(c):
@@ -351,3 +357,133 @@ func fusion_compiled_shows_brief_alert_banner() -> void:
 	r.free()
 	await process_frame
 	finished["fusion_compiled_shows_brief_alert_banner"] = true
+
+func chest_and_theatre_alerts_display_and_restore_permanent_banner() -> void:
+	var r := await _fresh_run()
+	r.set_physics_process(false)
+	var ui := _ui(r)
+	var alert: Label = ui._hud.get_node("Alert")
+
+	r.emit_signal("chest_opened", "LOOT CHEST // packet() R2 (+100 SALVAGE)")
+	_check("chest_opened sets Alert banner text",
+		alert.text, "LOOT CHEST // packet() R2 (+100 SALVAGE)")
+	_check("chest_opened lights HUD chrome alert", ui._chrome.alert, true)
+	ui._process(ui.FUSION_ALERT_SECONDS + 0.1)
+	_check("chest alert clears after its display window", alert.text, "")
+
+	r.phase = r.Phase.CLEARED
+	ui._refresh()
+	_check("collapse banner is active before theatre alert",
+		alert.text.contains("COLLAPSE"), true)
+	r.emit_signal("theatre_alert", "DATA COURIER DETECTED")
+	_check("theatre_alert shows wave set-piece text",
+		alert.text, "DATA COURIER DETECTED")
+	ui._process(ui.FUSION_ALERT_SECONDS + 0.1)
+	_check("permanent collapse banner returns after theatre alert expires",
+		alert.text.contains("COLLAPSE"), true)
+
+	r.emit_signal("theatre_alert", "CLOSING RING DETECTED")
+	_check("theatre_alert displays closing ring notice",
+		alert.text, "CLOSING RING DETECTED")
+	r.free()
+	await process_frame
+	finished["chest_and_theatre_alerts_display_and_restore_permanent_banner"] = true
+
+func objective_shows_mode_tags_and_live_courier_direction() -> void:
+	var r := await _fresh_run()
+	r.set_physics_process(false)
+	var ui := _ui(r)
+	var obj: Label = ui._hud.get_node("ObjectivePanel/Objective")
+
+	ui._refresh()
+	_check("default objective omits SEC tag", obj.text.contains("SEC "), false)
+	_check("default objective omits TURBO tag", obj.text.contains("TURBO"), false)
+	_check("default objective omits COURIER line", obj.text.contains("COURIER"), false)
+
+	r.security_level = 3
+	r.turbo_mode = true
+	ui._refresh()
+	_check("objective displays SEC level tag", obj.text.contains("SEC 3"), true)
+	_check("objective displays TURBO tag", obj.text.contains("TURBO"), true)
+
+	var cpos: Vector2 = r.player_pos[r.local_slot] + Vector2(300.0, -300.0)
+	var ct = r.enemy_types[r._courier_index]
+	var ci: int = r.enemies.spawn(cpos, Vector2.ZERO, ct.integrity, 16.0, r._courier_index)
+	r._spawn_enemy_state(ci, ct.integrity, ct.behaviour)
+	ui._refresh()
+	var want_dist: int = int(r.player_pos[r.local_slot].distance_to(cpos))
+	_check("objective shows live courier bearing and distance",
+		obj.text.contains("COURIER E %dm" % want_dist), true)
+
+	r.enemies.state[ci] = Population.DEAD
+	ui._refresh()
+	_check("courier line clears once courier is gone",
+		obj.text.contains("COURIER"), false)
+	r.free()
+	await process_frame
+	finished["objective_shows_mode_tags_and_live_courier_direction"] = true
+
+func end_screen_renders_exploit_dps_breakdown_and_fits_viewport() -> void:
+	var r := await _fresh_run()
+	r.set_physics_process(false)
+	var ui := _ui(r)
+	var table := ModuleTable.by_id()
+	var ls: int = r.local_slot
+	var lo: Loadout = r.loadouts[ls]
+	lo.exploits.clear()
+	var ids := [&"packet", &"chain", &"beam", &"spike", &"broadcast"]
+	for i in ids.size():
+		var ex := Exploit.new()
+		ex.place(table[ids[i]])
+		if i == 0:
+			ex.vector.rank = 2
+		ex.place(table[&"interval"])
+		lo.exploits.append(ex)
+	r._recompile()
+	r.security_level = 4
+	r.turbo_mode = true
+	r.director.elapsed = 100.0
+	var dmgs := [1000.0, 500.0, 250.0, 100.0, 0.0]
+	var ks := [25, 10, 5, 2, 0]
+	var fls := [0, 4, 2, 1, 0]
+	for i in ids.size():
+		var gid: int = r._gid(ls, i)
+		r._exploit_dmg[gid] = dmgs[i]
+		r._exploit_kills[gid] = ks[i]
+		r._exploit_flips[gid] = fls[i]
+
+	ui._on_end(true, 900)
+	var etext: Label = ui._end.get_node("Text")
+	var t: String = etext.text
+	_check("end screen shows SEC badge", t.contains("SEC 4"), true)
+	_check("end screen shows TURBO badge", t.contains("TURBO"), true)
+	_check("end screen renders breakdown header", t.contains("exploit breakdown"), true)
+	_check("breakdown lists top weapon name and rank", t.contains("packet() R2"), true)
+	_check("breakdown scales full bar for top damage row", t.contains("██████████"), true)
+	_check("breakdown scales half bar for 50% damage row", t.contains("█████░░░░░"), true)
+	_check("breakdown renders empty bar for zero damage row", t.contains("░░░░░░░░░░"), true)
+	_check("breakdown shows damage and DPS for top row",
+		t.contains("1000") and t.contains("10.0/s"), true)
+	_check("breakdown shows kills and flips columns",
+		t.contains("25K") and t.contains("4F"), true)
+
+	var original_size := root.size
+	root.size = Vector2i(1280, 720)
+	for frame in 4:
+		await process_frame
+	var viewport: Rect2 = ui._end.get_global_rect()
+	var text_rect: Rect2 = etext.get_global_rect()
+	_check("end summary with 5 rows fits inside 1280x720",
+		viewport.encloses(text_rect), true)
+	var btn_count := 0
+	for child in ui._end.get_children():
+		if child is Button:
+			btn_count += 1
+			var brect: Rect2 = child.get_global_rect()
+			_check("end button fits inside 1280x720", viewport.encloses(brect), true)
+			_check("end table stays clear above button", text_rect.end.y < brect.position.y, true)
+	_check("end screen exposes action button", btn_count > 0, true)
+	root.size = original_size
+	r.free()
+	await process_frame
+	finished["end_screen_renders_exploit_dps_breakdown_and_fits_viewport"] = true

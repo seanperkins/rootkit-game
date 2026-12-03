@@ -594,9 +594,11 @@ func reroll_and_banish_navigation_and_paused_refresh() -> void:
 	await process_frame
 	var ls: int = r.local_slot
 
-	# Initial free reroll & banish labels.
+	# Initial free reroll & banish labels (Operator passive grants +1 free reroll).
 	var rr: Button = ui.reroll_button()
-	_check("reroll starts showing free charges", "Reroll (2 free)" in rr.text, true)
+	var start_rerolls: int = int(r.offers.rerolls_left[ls])
+	_check("reroll starts showing free charges",
+		("Reroll (%d free)" % start_rerolls) in rr.text, true)
 	_check("reroll starts enabled", rr.disabled, false)
 	var bbtns: Array = ui.banish_buttons()
 	_check("every regular card gets a Banish button",
@@ -635,11 +637,13 @@ func reroll_and_banish_navigation_and_paused_refresh() -> void:
 	ui.reroll_button().mouse_entered.emit()
 	_check("mouse hover moves highlight to Reroll", ui.highlighted(), ui.reroll_button())
 
-	# Spend both free rerolls -> switches to paid salvage label.
+	# Spend all free rerolls -> switches to paid salvage label.
 	_key(ui, KEY_ENTER)
-	_check("first free reroll leaves 1 free", "Reroll (1 free)" in ui.reroll_button().text, true)
-	ui.reroll_button().mouse_entered.emit()
-	_key(ui, KEY_ENTER)
+	_check("first free reroll decrements free charges",
+		("Reroll (%d free)" % (start_rerolls - 1)) in ui.reroll_button().text, true)
+	for _spent in range(1, start_rerolls):
+		ui.reroll_button().mouse_entered.emit()
+		_key(ui, KEY_ENTER)
 	_check("exhausted free rerolls show 15 salvage cost",
 		"Reroll (15 salvage)" in ui.reroll_button().text, true)
 
