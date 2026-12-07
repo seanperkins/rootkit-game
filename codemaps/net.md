@@ -58,7 +58,7 @@ Ring of `RING = 128` ticks × `MAX_PLAYERS` records `{move, aim, card, target, o
 - **Transport (`Node`, ENet):** 2 channels (ch 0 reliable-ordered + unreliable CHECKSUM; ch 1 reliable SNAPSHOT). Strict host/client sender checks on `SNAPSHOT` and controls; relayed `CONTROL`/`SNAPSHOT` stay strictly on relay path; `send_input`/`_handle`/`_held` plumb `flags`. Direct punched links (`max_peers = 2`, `DirectLink.peers` simultaneous open) keep `DIRECT_REPLAY_MAX = 128` replayable window (INPUT/RELAY only) for seamless fallback; `rejoin()` defers while `_polling`.
   - `flush_outbound()` pushes queued packets (main peer + links) immediately; `flush_relay` chunks at `RELAY_MAX_RECORDS` 255.
   - `ENET_TIMEOUT_LIMIT` 32 is ENet's backoff multiplier (not ms). Relay hostname is resolved to IPv4 for discovery.
-  - Punch: `same_nat` dials the LAN candidate first, otherwise the reflexive one; the other is retried (`LAN_FALLBACK_MS` 1000). Simultaneous open keeps the host-initiated link (`_is_preferred_direct`).
+  - Punch: `same_nat` dials LAN first and switches to reflexive after `LAN_FALLBACK_MS` (1000); otherwise reflexive first, switching to LAN `LAN_FALLBACK_MS` before `PUNCH_TIMEOUT_MS`. Simultaneous open keeps the host-initiated link (`_is_preferred_direct`).
   - `Transport.relay_endpoint()`: user args `--relay host[:port]`, `--punch-port N` override `SessionRules`.
   - Pings start once `_session_id() != 0` (lobby included).
 

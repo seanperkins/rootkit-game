@@ -25,8 +25,10 @@ Named children are runtime contracts (`test_hud`); nodes and text are cached/dir
 
 ### Offers
 
-- Rarity borders (cyan OVERCLOCKED, gold ZERO-DAY); `RecipeTable.card_badge` line; `_preview_text` compiles a temporary `Loadout` (shows overflow salvage).
-- Per-card Banish, Reroll (free/paid), Decline (`"Draft cards"` on a round fusion).
+- `level_up_offered` passes `[module, targets, rarity]` (2-element form defaults to STANDARD).
+- Rarity borders (cyan OVERCLOCKED, gold ZERO-DAY); `RecipeTable.card_badge` line (`[ROW N]` when several targets); `_preview_text` compiles a temporary `Loadout` (shows overflow salvage).
+- Per-card Banish, Reroll (free/paid), Decline (`"Draft cards"` on a round fusion). `_refresh_offer_affordability` keeps running while paused.
+- Recipe panel marks constituents at rank 3; `[READY]` only when one row passes `lo.can_fuse()`.
 - Shortcuts: `reroll` / `banish` actions, edge-gated (`_shortcut_edge`) because they sit on analog triggers.
 - `_set_title(kind)` builds the legend from `InputPrompts`; `_sync_prompts` rewrites on device change.
 
@@ -65,11 +67,13 @@ Named children are runtime contracts (`test_hud`); nodes and text are cached/dir
 ## `scripts/meta/meta_screen.gd` & `settings_panel.gd`
 
 - **Hub:** Program, TURBO, SEC, start, multiplayer, upgrades, `CODEX (X/20)`, **TEST BENCH** (`_start_test_bench`, disabled while linked), settings, exit.
+- **Fusion Codex:** scrollable list of all 20 recipes; discovered show constituents, others `??? [LOCKED]` with a vector hint.
 - **Gamepad:** explicit focus grid (`_wire_rows`); modals disable focus below them and restore it; codex scrolls with up/down; footer hint follows the device.
 - **Shop:** 10 buff rows; ids must exist in `SaveGame._default()["buffs"]`.
 - **Lobby:** shared TURBO/SEC (host), per-peer ms + `[direct]`/`[relay]`.
 - **SettingsPanel** (hub and pause, two columns, own focus loop): volumes, shake, damage numbers, fullscreen · aim mode, CRT intensity, hit-flash intensity, co-op ally FX, show radar, reset tips. `apply()` pushes audio, CRT and window mode.
-- Menu audio and updater as in `audio.md` / `scripts/update/`.
+- **Updater UI:** modal defaults focus to "not now"; `_move_to_applications` shell-quotes the source and strips quarantine; `packaging/updater/windows.ps1` swaps with rollback.
+- Menu audio: see `audio.md`.
 
 ## World rendering
 

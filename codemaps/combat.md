@@ -41,28 +41,30 @@ Serialized as `@caches`, validated by `ArenaCaches.validate_state`.
 | Pool | Behaviour |
 |---|---|
 | Data caches (`MAX_CACHES 12`, radius 18) | 10 per subnet (6 at Sec 5); drops REPAIR 30 / MAGNET 25 / EMP 25 / SALVAGE 20 |
-| Pickups (`MAX_PICKUPS 24`, 45 s) | `REPAIR` 25% HP within 260 px · `MAGNET` 3 s pulls all shards (cleared if holder dies/parks) · `EMP` `40×subnet` AoE + clears hostiles in 320 px · `SALVAGE` `+60×subnet` |
-| Chests (`MAX_CHESTS 8`) | From minibosses and couriers: `+100×subnet`, each LIVE slot gets a queued fusion or a random rank-up |
+| Pickups (`MAX_PICKUPS 24`, 45 s) | `REPAIR` 25% HP within 260 px · `MAGNET` 3 s pulls all shards at 620 px/s (cleared if holder dies/parks) · `EMP` `40×subnet` AoE + clears hostiles in 320 px · `SALVAGE` `+60×subnet` |
+| Chests (`MAX_CHESTS 8`) | From minibosses and couriers: `+100×subnet`, each LIVE slot gets a queued fusion or a random rank-up (+50 salvage fallback); hitstop, gold blast, `chest_opened` |
 
 ## `Terrain` & `SpawnDirector`
 
-- **Terrain** (`scripts/run/terrain.gd`): only the active subnet (`subnet_number 1..3`, `VariantLayout {NORMAL, HOT, COMPACT}`), 4 entry pads, east archive, Sentinel `spire_points`, `teleporter_pos()`.
+- **Terrain** (`scripts/run/terrain.gd`): only the active subnet (`subnet_number 1..3`, `VariantLayout {NORMAL, HOT, COMPACT}`; HOT adds 12 5×5 panels, COMPACT ~40% less open ground), 4 entry pads, east archive, Sentinel `spire_points`, `teleporter_pos()`.
   - Fast paths: gate-block bounding box (`_has_blocks`) inside `is_solid`/`slide`/`avoid`; scanline `_reach`; `_place_spires` reuses `_fill_unreachable`'s flood; `build_distance_field` reverses BFS order into the collapse order.
 - **SpawnDirector** (`scripts/run/spawn_director.gd`): `SUBNET_SECONDS 300` (Turbo 180), `HP_PER_SUBNET 1.55`, `HP_OVER_SUBNET 0.45`, `HP_ROWS 1.15`, `MINIBOSS_TIMES [80,145,200,240]`.
-- **Wave theatre** (`step_events`): `ring_done`, `courier_done`, `stampede_done` (all hashed).
+- **Wave theatre** (`step_events(turbo)`, flags hashed), standard/Turbo seconds: `ring_done` 65/40 (20-enemy 360 px closing ring) · `courier_done` 110/65 (`data_courier`) · `stampede_done` 155/95 (16-enemy diagonal column + beam telegraph).
 
 ## `run.gd` — skills, status, bosses, progression
 
 | Program skill (cooldown) | Effect | Passive |
 |---|---|---|
 | `operator` OVERCLOCK (8 s) | 2.5 s 1.6× cadence | +1 reroll, +10% XP |
-| `ghost` PHASE BLINK (4.5 s) | 0.22 s 3.2× dash + i-frames | +20% damage while moving |
-| `bulwark` KINETIC SLAM (7 s) | 180 px `28×subnet` + knockback + 24 shield | shielded hits reflect `18×subnet` in 140 px |
-| `virus` CORRUPT PULSE (7.5 s) | 220 px corruption + 3 s botnet life | +4 botnet cap, 110 px corruption aura |
+| `ghost` PHASE BLINK (4.5 s) | 0.22 s 3.2× dash + i-frames | +20% damage while moving (≥65% speed) |
+| `bulwark` KINETIC SLAM (7 s) | 180 px `28×subnet` + 520 knockback + 24 shield | shielded hits reflect `18×subnet` in 140 px |
+| `virus` CORRUPT PULSE (7.5 s) | 220 px corruption + 3 s botnet life | +4 botnet cap, 110 px 2.5/s corruption aura |
 
 - `_hit()`: shielded-Sentinel guard, Exposed Corruption 1.25×, deterministic crits, presentation-only `_exploit_dmg` (`exploit_report(slot)`).
 - `_on_death()`: slowed-kill **Shatter** (90 px, `0.35×_spawn_hp`), courier/miniboss chests.
 - Behaviours: `CHASE, CHARGER, FLANKER, SUPPORT, AMBUSHER, RANGED, COURIER`.
+  - Charger: windup 0.7 s, dash 0.85 s at ×3.6, recover 0.8 s.
+  - Courier: flees nearest LIVE, escapes at 25 s; a kill drops a chest + `150×subnet` salvage.
 - Bosses (`EnemyTable.BOSS_IDS`): `sentinel_array` (4 capture spires), `worm_exe_segment` (head + regenerating segments), `root_cause` (3 phases → WIN).
 - XP in integer twentieths (`XP_SCALE 20`, `_xp_rem`); `_bank_slot` uses a monotonic watermark × `security_salvage_mult`.
 
