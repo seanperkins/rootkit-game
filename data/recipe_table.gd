@@ -204,6 +204,66 @@ static func near_miss(ex: Exploit) -> StringName:
 			return want
 	return &""
 
+static var _module_names: Dictionary = {}
+
+static func _module_name(id: StringName) -> String:
+	if _module_names.is_empty():
+		for m in ModuleTable.all():
+			_module_names[m.id] = m.display_name
+	return _module_names.get(id, String(id))
+
+## Fusion progress for `lo`: one entry per recipe with at least one constituent
+## held, ordered READY, CLOSE, STARTED, then most owned, then table order. A
+## recipe whose fused head is already held is left out.
+##
+## `owned_count` counts constituents held ANYWHERE. Fusion needs one row to hold
+## all three, so 3/3 split across rows or under rank is CLOSE, not READY. READY
+## is exactly Loadout.can_fuse, so the radar never promises a fusion the game
+## would refuse. `discovered` is SaveGame.discovered_fusions().
+static func radar_entries(lo: Loadout, discovered: Array) -> Array:
+	var out := []
+	if lo == null:
+		return out
+	var known := {}
+	for id in discovered:
+		known[str(id)] = true
+	# Three statuses by up to three owned. Filling buckets in table order gives
+	# a total order with no comparator (sort_custom is not stable).
+	var buckets := [[], [], [], [], [], [], [], [], []]
+	for r in all():
+		if lo.holds(r.fused.id) >= 0:
+			continue
+		var owned := 0
+		var missing := []
+		for id in [r.vector_id, r.trigger_id, r.payload_id]:
+			if lo.holds(id) >= 0:
+				owned += 1
+			else:
+				missing.append(_module_name(id))
+		if owned == 0:
+			continue
+		var ready_row := -1
+		if owned == 3:
+			for row in lo.exploits.size():
+				if lo.can_fuse(row, r.fused):
+					ready_row = row
+					break
+		var band := 0 if ready_row >= 0 else (1 if owned >= 2 else 2)
+		var seen: bool = known.has(String(r.fused.id))
+		buckets[band * 3 + 3 - owned].append({
+			&"recipe": r,
+			&"status": ["READY", "CLOSE", "STARTED"][band],
+			&"owned_count": owned,
+			&"total_count": 3,
+			&"ready_row": ready_row,
+			&"discovered": seen,
+			&"missing_names": missing,
+			&"display_name": r.fused.display_name if seen else "???",
+		})
+	for bucket in buckets:
+		out.append_array(bucket)
+	return out
+
 ## Pure, deterministic table-order recipe badge lookup for a candidate card `m`
 ## placed/ranked with `rank_delta` on `lo`. Priority: ready > completes > progress.
 static func card_badge(lo: Loadout, m: Module, rank_delta: int = 1) -> Dictionary:
