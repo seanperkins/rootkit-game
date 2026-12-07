@@ -14,7 +14,9 @@ extends SceneTree
 
 const OUT := "res://.tmp/wave2-shots"
 const SETTLE_FRAMES := 45
-const MAX_STEP_FRAMES := 3600
+## Wall clock, not frames: an uncapped window would burn a frame budget before
+## the bench had ticked, and a missing dependency must not hang the tool.
+const TIMEOUT_MS := 30000
 const SEED := 20260830
 const BENCH_TICKS := 330
 const NAMES := ["alpha", "bravo", "cipher", "delta"]
@@ -41,6 +43,11 @@ var steps: Array = []
 var failures := PackedStringArray()
 var current := -1
 var frames := 0
+var step_since := 0
+## When _process first found a dependency missing, or -1 while all are present.
+var waiting_since := -1
+var bench_from := 0
+var bench_full_frames := 0
 
 func _initialize() -> void:
 	if DisplayServer.get_name() == "headless":
@@ -56,20 +63,24 @@ func _initialize() -> void:
 	_plan()
 
 func _process(_dt: float) -> bool:
-	if run == null or run.terrain == null:
-		return false
-	if ui == null:
-		for child in run.get_children():
-			if child is CanvasLayer and child.has_method("bind"):
-				ui = child
-		return false
+	var missing := _missing_dependency()
+	if missing != "":
+		if waiting_since < 0:
+			waiting_since = Time.get_ticks_msec()
+		if Time.get_ticks_msec() - waiting_since < TIMEOUT_MS:
+			return false
+		printerr("shot_wave2: gave up waiting for %s (%s run)" % [missing,
+			"party" if current < 0 else "bench"])
+		quit(1)
+		return true
+	waiting_since = -1
 	if current < 0:
 		_begin(0)
 		return false
 	frames += 1
 	var step: Array = steps[current]
 	var ready: bool = step[2].call(frames)
-	if not ready and frames < MAX_STEP_FRAMES:
+	if not ready and Time.get_ticks_msec() - step_since < TIMEOUT_MS:
 		return false
 	if step[0] != "":
 		if not ready:
@@ -88,9 +99,22 @@ func _process(_dt: float) -> bool:
 	quit(0 if failures.is_empty() else 1)
 	return false
 
+## What the current run still lacks, or "". Binds `ui` when it appears.
+func _missing_dependency() -> String:
+	if run == null:
+		return "the run scene"
+	if run.terrain == null:
+		return "run.terrain"
+	if ui == null:
+		for child in run.get_children():
+			if child is CanvasLayer and child.has_method("bind"):
+				ui = child
+	return "" if ui != null else "the run's UI layer"
+
 func _begin(index: int) -> void:
 	current = index
 	frames = 0
+	step_since = Time.get_ticks_msec()
 	steps[index][1].call()
 
 func _step(title: String, setup: Callable, check: Callable = func(): return true,
@@ -112,8 +136,7 @@ func _plan() -> void:
 		func(): return ui._overlay.visible and ui._tip_panel.visible)
 	# No subnet-3 collapse: the last boss wins the campaign instead.
 	_step("", _start_bench_run)
-	_step("test-bench", _stage_bench, _check_bench,
-		func(_n: int): return run.tick >= BENCH_TICKS)
+	_step("test-bench", _stage_bench, _check_bench, _bench_ready)
 
 func _save(title: String) -> void:
 	var path := "%s/%s.png" % [OUT, title]
@@ -388,8 +411,17 @@ func _stage_bench() -> void:
 		if not run._sandbox.set_slot_module(run, slot, r[0], r[1], r[2]):
 			failures.append("test-bench: refused %s on row %d" % [r[1], r[0] + 1])
 	ui._drawer._spawn_dummies(true)
-	ui._drawer._refresh()
+	bench_from = run.tick
 	ui._refresh()
+
+## A full DPS window counted from the dummies, not from the run's creation (the
+## bench ticks all through the step before), then frames for the drawer to draw
+## it.
+func _bench_ready(_n: int) -> bool:
+	if run.tick - bench_from < BENCH_TICKS:
+		return false
+	bench_full_frames += 1
+	return bench_full_frames > 3
 
 # ----------------------------------------------------------------- checks ---
 
@@ -403,4 +435,5 @@ func _check_collapse() -> bool:
 func _check_bench() -> bool:
 	return ui._drawer.is_visible_in_tree() and run._sandbox.dummy_count() > 0 \
 		and run._sandbox.rolling_dps() > 0.0 \
+		and not ui._drawer.dps_label.text.begins_with("DPS (5s) 0.0 ") \
 		and run.loadouts[run.local_slot].exploits.size() == Loadout.MAX_EXPLOITS
