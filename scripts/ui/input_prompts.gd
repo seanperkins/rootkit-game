@@ -18,10 +18,11 @@ const MOUSE_THRESHOLD_SQ := 9.0
 
 ## action -> label per DeviceKind, in enum order [KB, XBOX, PLAYSTATION, GENERIC].
 ##
-## accept, cancel, skill, pause, move and aim name real project.godot bindings
-## (test_input_prompts checks them against the InputMap). reroll, banish, peek
-## and radar have no InputMap action yet: these labels are the binding contract
-## for whoever adds one.
+## Every entry names a real project.godot binding, and test_input_prompts checks
+## them against the InputMap (aim excepted): change a binding and its label
+## together. accept is the `confirm` action and move is the four move_* actions.
+## reroll and banish sit on the analog triggers, so their pad events are joypad
+## MOTION, not buttons.
 ##
 ## GENERIC uses positions, not letters: an unrecognised pad may print A on the
 ## right-hand button.

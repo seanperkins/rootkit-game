@@ -839,6 +839,8 @@ var _mm_proj: MultiMeshInstance2D
 var _mm_shard: MultiMeshInstance2D
 var _mm_botnet: MultiMeshInstance2D
 var _camera: Camera2D
+## Held only so the void behind the arena can follow the subnet's palette.
+var _world_env: Environment
 
 # ---------------------------------------------------------------- the view ---
 #
@@ -2485,6 +2487,7 @@ func _process(_dt: float) -> void:
 	_refresh_view()
 	_camera.global_position = to_iso(player_render_pos[view_slot]) \
 		+ feel.shake_offset() * _shake_pref
+	_sync_environment()
 	_update_renderers()
 	queue_redraw()
 	_clarity.queue_redraw()
@@ -6183,13 +6186,18 @@ func _make_mm(size: float, z: int) -> MultiMeshInstance2D:
 	add_child(node)
 	return node
 
+## Follows whatever terrain is installed, so a new run, a subnet advance and a
+## snapshot restore all land on the right colour without telling anyone.
+func _sync_environment() -> void:
+	_world_env.background_color = \
+		SubnetPalette.for_subnet(maxi(terrain.subnet_number, 1))["env_bg"]
+
 ## Neon on black. Glow comes from WorldEnvironment with HDR 2D rather than a
 ## CanvasLayer shader — one full-screen pass cannot do a separable blur without
 ## a BackBufferCopy, and this path is both cheaper and idiomatic.
 func _build_environment() -> void:
 	var env := Environment.new()
 	env.background_mode = Environment.BG_COLOR
-	env.background_color = Color(0.016, 0.031, 0.027)
 	env.glow_enabled = true
 	env.glow_intensity = 1.6
 	env.glow_bloom = 0.55
@@ -6201,6 +6209,8 @@ func _build_environment() -> void:
 	var we := WorldEnvironment.new()
 	we.environment = env
 	add_child(we)
+	_world_env = env
+	_sync_environment()
 
 	# The two canvases either side of everything else. Named, because "what
 	# occludes what" is spread across four z_index numbers in three files and a
@@ -6652,6 +6662,8 @@ func _draw() -> void:
 	# Culled to the view rather than limited to the current subnet: the whole
 	# campaign is one map, and the walkway you are standing in belongs to the
 	# arena BEHIND you the moment you cross.
+	var walkway: Color = \
+		SubnetPalette.for_subnet(maxi(terrain.subnet_number, 1))["walkway"]
 	for gi in terrain.gates.size():
 		var g: Terrain.Gate = terrain.gates[gi]
 		if not g.corridor.has_area(): continue
@@ -6663,8 +6675,7 @@ func _draw() -> void:
 		var cr := Rect2(g.corridor.position - lap, g.corridor.size + lap * 2.0)
 		if not view.intersects(cr):
 			continue
-		draw_colored_polygon(_ground_quad(cr.position, cr.end),
-			Color(0.035, 0.085, 0.075))
+		draw_colored_polygon(_ground_quad(cr.position, cr.end), walkway)
 
 	# Orbiter trails, drawn from RENDER positions so the arc and the glyph
 	# agree at every frame fraction. Mines and orbiters themselves are glyphs
@@ -7393,6 +7404,7 @@ func _build_manifest() -> void:
 			"_mm_enemy": "presentation", "_mm_proj": "presentation",
 			"_mm_shard": "presentation", "_mm_botnet": "presentation",
 			"_camera": "presentation", "_session": "immutable descriptor",
+			"_world_env": "presentation: background colour follows the terrain's subnet",
 			"view_slot": "presentation: the slot this screen looks through",
 			"_spectate": "presentation: the chosen spectate target",
 			"_transport": "the network, polled above the guard; never simulation",

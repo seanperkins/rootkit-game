@@ -1,9 +1,9 @@
 class_name SubnetPalette extends RefCounted
 
-## What each subnet's WORLD is made of: floor, slab, standing objects, falling
-## chunks. Entities, hazards and gameplay signals (the capture block, the open
-## gate, the zone-kind hues) keep one colour everywhere — they are read by
-## colour, so a theme must not move them.
+## What each subnet's WORLD is made of: the void behind it, floor, walkway, slab,
+## standing objects, falling chunks. Entities, hazards and gameplay signals (the
+## capture block, the open gate, the zone-kind hues) keep one colour everywhere —
+## they are read by colour, so a theme must not move them.
 ##
 ## Presentation only. The entries are const, so a lookup allocates nothing.
 ##
@@ -20,6 +20,8 @@ class_name SubnetPalette extends RefCounted
 const PALETTES := [
 	{ # 1 — DMZ: classic ROOTKIT emerald and cyan.
 		"ground": Color(0.0088, 0.0248, 0.022),
+		"env_bg": Color(0.016, 0.031, 0.027),
+		"walkway": Color(0.035, 0.085, 0.075),
 		"line": Color(0.07, 0.18, 0.17, 0.60),
 		"edge": Color(0.35, 1.00, 0.75, 0.9),
 		"glow": Color(0.12, 0.45, 0.34, 0.35),
@@ -47,6 +49,8 @@ const PALETTES := [
 		# which entities draw over. Standing wireframes draw over THEM, so those
 		# turn acid yellow: amber there would pass for the block and gold shards.
 		"ground": Color(0.028, 0.016, 0.056),
+		"env_bg": Color(0.026, 0.017, 0.044),
+		"walkway": Color(0.070, 0.045, 0.125),
 		"line": Color(0.18, 0.11, 0.32, 0.60),
 		"edge": Color(0.98, 0.74, 0.08, 0.9),
 		"glow": Color(0.42, 0.28, 0.05, 0.35),
@@ -73,6 +77,8 @@ const PALETTES := [
 	{ # 3 — Kernel Core: muted burgundy mass, pale white-gold edges. The mass is
 		# kept very dark so scarlet-and-white hostile fire stays on top of it.
 		"ground": Color(0.040, 0.014, 0.022),
+		"env_bg": Color(0.036, 0.015, 0.022),
+		"walkway": Color(0.090, 0.032, 0.044),
 		"line": Color(0.21, 0.080, 0.100, 0.60),
 		"edge": Color(0.94, 0.85, 0.62, 0.9),
 		"glow": Color(0.40, 0.31, 0.18, 0.35),
