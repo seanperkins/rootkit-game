@@ -1,4 +1,4 @@
-> Generated: 2026-12-03 | Token-lean format for LLM context
+> Generated: 2026-12-07 | Token-lean format for LLM context
 
 # Audio and feel
 
@@ -59,6 +59,7 @@ band-limiting, distinct boss waveforms, and 6 distinct variants for every bank i
 
 - Calls `BusFx.ensure_all()` and applies saved `volume_sfx` (mute at `0`, `linear_to_db(maxf(v, 0.0001))`).
 - **Two-tier voice pool (`VOICES = 20`):** `GENERAL_VOICES = 14` + `PRIORITY_VOICES = 6` (`PRIORITY_IDS`: fanfares, skills, boss events, pickups, `win`/`death`, `ui_*`) so high-rate hits/fire never truncate hero sounds.
+- **Hit-SFX dedup:** `run._steps78_drain` emits each `HIT_SOUNDS` weight class at most once per cascade pass.
 - **Rate limiter (`RATE_LIMIT`):** Drops overflow (`hit_*` 11/s, `kill` 12/s, `pickup` 7/s, `flip` 8/s, `DEFAULT_RATE 20/s`).
 - **Ascending XP combo pitch:** Consecutive `"pickup"` plays within `PICKUP_STREAK_MS = 400` step up `PICKUP_SCALE = [0, 2, 3, 5, 7, 10, 12, 15]` semitones via `pickup_streak_pitch(streak)`.
 - **`play_ui(id)`:** Plays on priority pool at unity pitch (`35 ms` debounce on `"ui_hover"`).
