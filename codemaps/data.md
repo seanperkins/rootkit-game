@@ -1,4 +1,4 @@
-> Generated: 2026-12-03 | Token-lean format for LLM context
+> Generated: 2026-12-07 | Token-lean format for LLM context
 
 # Data tables and persistence
 
@@ -62,14 +62,26 @@ text resources to binary, which would empty a directory scan).
 
 ```json
 { "version": 3, "salvage": 0, "kills": 0, "flips": 0, "unlocked": [],
-  "discovered_fusions": [], "max_security": 0,
+  "discovered_fusions": [], "seen_tips": [], "max_security": 0,
   "buffs": { "cpu_cycles": 0, "draft_control": 0, "memory": 0, "firewall": 0, "encryption": 0,
              "bus_speed": 0, "addressing": 0, "bandwidth": 0, "overclock_xp": 0, "branch_predict": 0 },
   "prefs": { "volume_master": 0.8, "volume_sfx": 0.8, "volume_music": 0.5, "shake": 1.0,
-             "damage_numbers": 1.0, "turbo": 0.0, "security_level": 0.0,
+             "damage_numbers": 1.0, "fullscreen": 1.0, "turbo": 0.0, "security_level": 0.0,
+             "aim_mode": 0.0, "crt_intensity": 1.0, "flash_intensity": 1.0,
+             "ally_fx_opacity": 0.65, "show_radar": 1.0,
              "display_name": "", "program": "operator", "last_address": "127.0.0.1" } }
 ```
 
+| Comfort pref (`PREF_RANGES`) | Range | Meaning |
+|---|---|---|
+| `aim_mode` | 0..1 | 0 manual, 1 Auto-Nearest (`AUTO_AIM_RANGE` 900; shapes only the staged record) |
+| `crt_intensity`, `flash_intensity` | 0..1 | CRT overlay; vignette + enemy hit flash |
+| `ally_fx_opacity` | 0.25..1 | Teammate projectiles/trails |
+| `show_radar`, `fullscreen` | 0..1 | Toggles |
+
+- **Tips:** `tip_seen(id)`, `mark_tip_seen(id) -> bool` (true only first time), `reset_tips()`; `seen_tips` keeps known `MicroTips` ids, deduplicated.
+- **Write hardening:** `buy()` rejects unknown buff ids; `bank()` never decreases salvage/kills/flips; `unlocked` is deduplicated.
+- **Test Bench:** never writes the save (`sandbox_mode` gates bank, fusion and win records).
 - **Hostile-input guards:** `_num(v, fallback)` rejects non-numeric/`null`/`NAN`/`±INF` on every numeric field & both `version` reads; `discovered_fusions` sanitized to unique strings present in `RecipeTable.by_fused_id()`; `max_security` clamped `0..5`; `PREF_RANGES` clamped on write & read; `PREF_STRINGS` sanitized on write & read; future-version backup `p + ".v%d"` respects test paths.
 - **Persistent APIs:** `record_fusion(id) -> bool`, `discovered_fusions()`, `max_security()`, `record_win_security(played_level) -> int`, `session_counters()`, `sanitise_session_counters()`.
 - **Two stat namespaces (`BUFF_COST_BASE 60`, `STEP 30`, `BUFF_MAX 10`):**
