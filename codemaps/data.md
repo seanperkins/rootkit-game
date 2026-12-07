@@ -81,7 +81,7 @@ text resources to binary, which would empty a directory scan).
 
 - **Tips:** `tip_seen(id)`, `mark_tip_seen(id) -> bool` (true only first time), `reset_tips()`; `seen_tips` keeps known `MicroTips` ids, deduplicated.
 - **Write hardening:** `buy()` rejects unknown buff ids; `bank()` never decreases salvage/kills/flips; `unlocked` is deduplicated.
-- **Test Bench:** never writes the save (`sandbox_mode` gates bank, fusion and win records).
+- **Test Bench:** writes no progression (`sandbox_mode` gates banking, fusion discovery and win records); preference changes (radar toggle, settings) still save.
 - **Hostile-input guards:** `_num(v, fallback)` rejects non-numeric/`null`/`NAN`/`±INF` on every numeric field & both `version` reads; `discovered_fusions` sanitized to unique strings present in `RecipeTable.by_fused_id()`; `max_security` clamped `0..5`; `PREF_RANGES` clamped on write & read; `PREF_STRINGS` sanitized on write & read; future-version backup `p + ".v%d"` respects test paths.
 - **Persistent APIs:** `record_fusion(id) -> bool`, `discovered_fusions()`, `max_security()`, `record_win_security(played_level) -> int`, `session_counters()`, `sanitise_session_counters()`.
 - **Two stat namespaces (`BUFF_COST_BASE 60`, `STEP 30`, `BUFF_MAX 10`):**
