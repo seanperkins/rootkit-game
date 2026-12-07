@@ -10,9 +10,10 @@ extends Node2D
 ## a tile is never cut part way through by the edge of the world — which is what
 ## made the ground read as a background image the arena stopped on top of.
 const STEP := Terrain.TILE
-const LINE := Color(0.07, 0.18, 0.17, 0.60)
-const EDGE := Color(0.35, 1.00, 0.75, 0.9)
-const GLOW := Color(0.12, 0.45, 0.34, 0.35)
+
+## Every colour here comes from SubnetPalette. An arena's palette follows the
+## same index as its circuit motif: the subnet's at runtime (one arena), the
+## arena's own position in a multi-arena fixture.
 
 ## The plane has thickness. Only the two NEAR edges are drawn — in this
 ## projection screen-y grows with (x + y), so the near edges are y = ymax and
@@ -20,9 +21,6 @@ const GLOW := Color(0.12, 0.45, 0.34, 0.35)
 ## Each tile along those edges gets its own face, so the ground reads as a
 ## field of cubes rather than a sheet of paper.
 const DEPTH := 30.0
-const FACE_NEAR := Color(0.035, 0.125, 0.100)   # y = ymax, the lit side
-const FACE_SIDE := Color(0.018, 0.070, 0.058)   # x = xmax, turned away
-const RIB := Color(0.20, 0.62, 0.48, 0.75)
 
 var target: Node2D
 
@@ -30,8 +28,6 @@ var target: Node2D
 ## Three arena roots, all BELOW the run's opaque collapse mask. Small cached
 ## patches let the renderer reject offscreen circuitry before submitting it.
 const CIRCUIT_SHADER := preload("res://shaders/circuit.gdshader")
-const CIRCUIT_HUES := [Color(0.22, 0.62, 0.44), Color(0.25, 0.50, 0.68),
-	Color(0.52, 0.40, 0.64)]
 const SECTOR := STEP * 3.0
 const PATCH_SECTORS := 4
 var _terrain: Terrain
@@ -97,12 +93,14 @@ func _draw() -> void:
 func _arena(r: Rect2, index: int) -> void:
 	var o: Vector2 = r.position
 	var sz: Vector2 = r.size
-	var hue: Color = CIRCUIT_HUES[index % CIRCUIT_HUES.size()]
-	var grid_colour := LINE.lerp(Color(hue.r, hue.g, hue.b, LINE.a), 0.12)
+	var pal := SubnetPalette.for_subnet(index + 1)
+	var hue: Color = pal.circuit_hue
+	var line: Color = pal.line
+	var grid_colour := line.lerp(Color(hue, line.a), 0.12)
 	var ground := PackedVector2Array([target.to_iso(r.position),
 		target.to_iso(Vector2(r.end.x, r.position.y)), target.to_iso(r.end),
 		target.to_iso(Vector2(r.position.x, r.end.y))])
-	draw_colored_polygon(ground, Color(hue.r * 0.040, hue.g * 0.040, hue.b * 0.050))
+	draw_colored_polygon(ground, pal.ground)
 
 	# The whole lattice for this arena, cached in fixed world positions.
 	#
@@ -122,10 +120,10 @@ func _arena(r: Rect2, index: int) -> void:
 		draw_line(target.to_iso(Vector2(o.x, y)),
 			target.to_iso(Vector2(o.x + sz.x, y)), grid_colour, 1.0)
 
-	_slab(o, sz, nx, ny)
-	_wall(o, sz, 0.0, EDGE, 3.0)
-	_wall(o, sz, 10.0, GLOW, 2.0)
-	_wall(o, sz, 22.0, GLOW * 0.6, 1.0)
+	_slab(o, sz, nx, ny, pal)
+	_wall(o, sz, 0.0, pal.edge, 3.0)
+	_wall(o, sz, 10.0, pal.glow, 2.0)
+	_wall(o, sz, 22.0, pal.glow * 0.6, 1.0)
 
 ## Sparse etched circuitry gives the three subnets different structures:
 ## routing branches, parallel memory banks, and nested core sockets. These
@@ -232,7 +230,7 @@ func _circuit_motif(traces: PackedVector2Array, etching: PackedVector2Array,
 
 func _draw_circuit_lines(layer: Node2D, traces: PackedVector2Array,
 		etching: PackedVector2Array, index: int) -> void:
-	var hue: Color = CIRCUIT_HUES[index % CIRCUIT_HUES.size()]
+	var hue: Color = SubnetPalette.for_subnet(index + 1).circuit_hue
 	if not etching.is_empty():
 		layer.draw_multiline(etching, hue * Color(0.60, 0.60, 0.60, 1.0), 1.0)
 	if not traces.is_empty():
@@ -248,7 +246,11 @@ func _socket(out: PackedVector2Array, centre: Vector2, size: Vector2) -> void:
 	var b := centre + size * 0.5
 	_path(out, [a, Vector2(b.x, a.y), b, Vector2(a.x, b.y), a])
 
-func _slab(o: Vector2, sz: Vector2, nx: int, ny: int) -> void:
+func _slab(o: Vector2, sz: Vector2, nx: int, ny: int, pal: Dictionary) -> void:
+	var face_near: Color = pal.face_near   # y = ymax, the lit side
+	var face_side: Color = pal.face_side   # x = xmax, turned away
+	var rib: Color = pal.rib
+	var edge: Color = pal.edge
 	var x0 := o.x
 	var x1 := o.x + sz.x
 	var y0 := o.y
@@ -261,24 +263,24 @@ func _slab(o: Vector2, sz: Vector2, nx: int, ny: int) -> void:
 	for i in nx:
 		var a: Vector2 = target.to_iso(Vector2(x0 + float(i) * STEP, y1))
 		var b: Vector2 = target.to_iso(Vector2(x0 + float(i + 1) * STEP, y1))
-		draw_colored_polygon(PackedVector2Array([a, b, b + down, a + down]), FACE_NEAR)
-		draw_line(a, a + down, RIB, 1.0)
+		draw_colored_polygon(PackedVector2Array([a, b, b + down, a + down]), face_near)
+		draw_line(a, a + down, rib, 1.0)
 	# Side face: the x = x1 edge, running along y.
 	for i in ny:
 		var a2: Vector2 = target.to_iso(Vector2(x1, y0 + float(i) * STEP))
 		var b2: Vector2 = target.to_iso(Vector2(x1, y0 + float(i + 1) * STEP))
-		draw_colored_polygon(PackedVector2Array([a2, b2, b2 + down, a2 + down]), FACE_SIDE)
-		draw_line(a2, a2 + down, RIB, 1.0)
+		draw_colored_polygon(PackedVector2Array([a2, b2, b2 + down, a2 + down]), face_side)
+		draw_line(a2, a2 + down, rib, 1.0)
 
 	# The bottom rail, and the vertical at the near corner where they meet.
 	var corner_l: Vector2 = target.to_iso(Vector2(x0, y1))
 	var corner_n: Vector2 = target.to_iso(Vector2(x1, y1))
 	var corner_r: Vector2 = target.to_iso(Vector2(x1, y0))
-	draw_line(corner_l + down, corner_n + down, EDGE, 2.0)
-	draw_line(corner_n + down, corner_r + down, EDGE, 2.0)
-	draw_line(corner_l, corner_l + down, EDGE, 2.0)
-	draw_line(corner_n, corner_n + down, EDGE, 2.0)
-	draw_line(corner_r, corner_r + down, EDGE, 2.0)
+	draw_line(corner_l + down, corner_n + down, edge, 2.0)
+	draw_line(corner_n + down, corner_r + down, edge, 2.0)
+	draw_line(corner_l, corner_l + down, edge, 2.0)
+	draw_line(corner_n, corner_n + down, edge, 2.0)
+	draw_line(corner_r, corner_r + down, edge, 2.0)
 
 func _wall(o: Vector2, sz: Vector2, inset: float, col: Color, w: float) -> void:
 	var a := o + Vector2(inset, inset)
