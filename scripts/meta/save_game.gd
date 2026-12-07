@@ -212,8 +212,9 @@ static func _sanitise(d: Dictionary) -> Dictionary:
 		for id in u:
 			if typeof(id) != TYPE_STRING:
 				continue
-			if known.has(StringName(id)):
-				keep.append(String(id))
+			var s_id := String(id)
+			if known.has(StringName(s_id)) and not (s_id in keep):
+				keep.append(s_id)
 		out["unlocked"] = keep
 	var df = d.get("discovered_fusions", [])
 	if typeof(df) == TYPE_ARRAY:
@@ -302,9 +303,9 @@ static func save_state() -> bool:
 
 static func bank(salvage: int, kills: int, flips: int) -> void:
 	var d := load_state()
-	d["salvage"] = clampi(d["salvage"] + salvage, 0, 1_000_000_000)
-	d["kills"] += kills
-	d["flips"] += flips
+	d["salvage"] = clampi(d["salvage"] + maxi(0, salvage), 0, 1_000_000_000)
+	d["kills"] = maxi(0, int(d["kills"]) + maxi(0, kills))
+	d["flips"] = maxi(0, int(d["flips"]) + maxi(0, flips))
 	for m in ModuleTable.LOCKED:
 		if _milestone_met(m, d) and not (String(m) in d["unlocked"]):
 			d["unlocked"].append(String(m))
@@ -442,14 +443,17 @@ static func buff_price(current: int) -> int:
 
 static func buy(name: StringName) -> bool:
 	var d := load_state()
-	var cur: int = d["buffs"].get(String(name), 0)
+	var key := String(name)
+	if not (d["buffs"] as Dictionary).has(key):
+		return false
+	var cur: int = int(d["buffs"][key])
 	if cur >= BUFF_MAX:
 		return false
 	var price := buff_price(cur)
 	if d["salvage"] < price:
 		return false
 	d["salvage"] -= price
-	d["buffs"][String(name)] = cur + 1
+	d["buffs"][key] = cur + 1
 	save_state()
 	return true
 

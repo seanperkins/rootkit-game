@@ -330,10 +330,23 @@ var _cap_ticks := 0.0
 ## (subnet 2 at 96.2s, pending vote false, 0 dropped events, normalised p95
 ## 6.047 ms). Keep the 11 ms reference budget, tolerance bands, and
 ## completed-transfer check unchanged.
+## Re-pinned 2026-12-07 after the cross-boundary invariants pass (INV-01):
+## moved the five grid-reading simulation actions (Bulwark/Virus skill AoE,
+## Virus Aura, landmine trigger, homing target re-acquire, and grid-based shard
+## pull) from `_step2_integrate` into `_step3b_post_grid` right after
+## `_step3_rebuild` so `grid` is pure intra-tick derived state and cannot
+## diverge host vs restored client on tick R+1. Homing projectiles (all four
+## fixture slots run rank-5 homing rows) and shard vacuum now query the fresh
+## tick-T grid instead of stale tick-(T-1) cells, trimming live enemy count by
+## 4.3% (134.6 -> 128.8) and hits/tick by 4.7% (1.29 -> 1.23) while keeping
+## kills/tick (0.244), campaign pacing (subnet 2 at 96.2s, pending vote false),
+## and zero dropped events identical (normalised p95 5.695 ms vs 11 ms budget).
+## Keep the 11 ms reference budget, tolerance bands, and completed-transfer
+## check unchanged.
 const BASELINE_OUTCOME := "timeout"
 const BASELINE_END_TICK := 30000
-const BASELINE_MEAN_ENEMIES := 134.6
-const BASELINE_MEAN_HITS := 1.29
+const BASELINE_MEAN_ENEMIES := 128.8
+const BASELINE_MEAN_HITS := 1.23
 const BASELINE_KILLS_PER_TICK := 0.244
 
 

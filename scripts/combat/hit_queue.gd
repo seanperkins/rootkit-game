@@ -145,7 +145,9 @@ func drain_pass(pop: Population, thresholds: PackedFloat32Array,
 	# --- apply -------------------------------------------------------------
 	for e in count:
 		var i := target[e]
-		if i >= pop.count:
+		if i < 0 or i >= pop.count:
+			continue
+		if pop.state[i] != Population.ALIVE:
 			continue
 		if pop.generation[i] != target_generation[e]:
 			continue          # stale event from a recycled slot

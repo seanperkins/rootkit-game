@@ -1038,6 +1038,9 @@ func _park(slot: int) -> void:
 	_skill_dir[slot] = Vector2.RIGHT
 	_virus_aura_acc[slot] = 0.0
 	_flags[slot] = 0
+	if _magnet_slot == slot:
+		_magnet_slot = -1
+		_magnet_timer = 0.0
 	_session.absent_ticks[slot] = lockstep.executed
 	_resolve_offer_on_slot_exit(slot)
 	_bank_slot(slot, false)
@@ -1090,6 +1093,9 @@ func _return(slot: int, t: int) -> void:
 		slot_state[slot] = SlotState.DEAD
 		lockstep.mark_present(slot)
 		lockstep.mark_dead(slot)
+		# Prime the returning slot's window even when DEAD so a subnet-clear
+		# DEAD -> LIVE reboot within `delay` ticks cannot deadlock lockstep.
+		lockstep.prime_slot(slot, t + 1, t + lockstep.delay)
 	alive = _any_live()
 	if _session.role == NetworkSession.Role.HOST:
 		_session.clear_latch()
@@ -2234,7 +2240,7 @@ func _step_world() -> void:
 	var sdt := SessionRules.TICK_DT
 	if phase == Phase.FIGHTING:
 		_step1_spawn(sdt)
-	_step2_integrate(sdt)
+	var skill_aoe_mask := _step2_integrate(sdt)
 	_step2c_gate()
 	if route_pending:
 		return
@@ -2244,6 +2250,7 @@ func _step_world() -> void:
 	_step_network_ops(sdt)
 	_step2b_zones(sdt)
 	_step3_rebuild()
+	_step3b_post_grid(sdt, skill_aoe_mask)
 	# Only while something reads it. _approach_dir consults the field for bosses
 	# and nothing else, so flooding 2401 cells through a wave of daemons buys
 	# precisely nothing — and this is the whole of its cost, so gating it here
@@ -2809,10 +2816,16 @@ func _worm_sample(id: int, steps_back: int) -> Vector2:
 	var c: int = _worm_cursor[id]
 	return trail[(c - steps_back + WORM_TRAIL_LEN * 2) % WORM_TRAIL_LEN]
 
-func _step2_integrate(dt: float) -> void:
+func _step2_integrate(dt: float) -> int:
 	# The simulation reads its slot and nothing else. Where the direction came
 	# from — keyboard, stick, a headless driver, a packet — was settled in
 	# _poll_local_input, above the guard, and is none of the tick's business.
+	# Grid-reading actions (Bulwark/Virus skill AoE, Virus Aura, landmine trigger,
+	# homing re-acquire, and grid-based shard pull) are deferred to
+	# _step3b_post_grid() right after _step3_rebuild() so `grid` is pure
+	# intra-tick derived state and can never read stale indices or desync after
+	# a snapshot restore.
+	var skill_aoe_mask := 0
 	for s in SessionRules.MAX_PLAYERS:
 		if slot_state[s] != SlotState.LIVE:
 			continue
@@ -2826,7 +2839,11 @@ func _step2_integrate(dt: float) -> void:
 		elif world_dir.length_squared() > 0.0:
 			player_facing[s] = world_dir.normalized()
 		if (_flags[s] & Lockstep.FLAG_SKILL) != 0 and _skill_cd[s] <= 0.0:
-			_activate_skill(s)
+			var prog: String = _program[s]
+			if prog == "bulwark" or prog == "virus":
+				skill_aoe_mask |= 1 << s
+			else:
+				_activate_skill(s)
 		var pos_before := player_pos[s]
 		var p := pos_before
 		if _program[s] == "ghost" and _skill_active[s] > 0.0:
@@ -2854,22 +2871,6 @@ func _step2_integrate(dt: float) -> void:
 		player_vel[s] = (p - pos_before) / maxf(dt, 0.0001)
 		if player_iframe[s] > 0.0:
 			player_iframe[s] -= dt
-		if phase == Phase.FIGHTING and _program[s] == "virus":
-			_virus_aura_acc[s] += dt
-			if _virus_aura_acc[s] >= 0.5:
-				_virus_aura_acc[s] -= 0.5
-				var origin := player_pos[s]
-				var r2 := 110.0 * 110.0
-				var gid := _gid(s, 0)
-				var vn := grid.query_radius_into(origin, 110.0, _buf, Grid.M_ENEMY)
-				for k in mini(vn, _buf.size()):
-					var e := Grid.index_of(_buf[k])
-					if e < 0 or e >= enemies.count or enemies.state[e] != Population.ALIVE:
-						continue
-					if _arriving[e] > 0.0 or _submerged[e] != 0 or _boss_shielded(e):
-						continue
-					if enemies.pos[e].distance_squared_to(origin) <= r2:
-						queue.append(HitQueue.Kind.CORRUPTION, gid, e, enemies.generation[e], 1.25)
 	# The players have moved for this tick; pack the LIVE positions once for
 	# every per-entity scan that follows.
 	_refresh_live_cache()
@@ -2969,45 +2970,33 @@ func _step2_integrate(dt: float) -> void:
 				continue
 			_orbit_phase[i] += ORBIT_RATE * dt
 			# Re-anchored on the OWNING slot: an orbiter rides the player who
-			# fired it, never whoever happens to be slot zero.
-			var anchor := maxi(_owner_slot(_proj_owner[i]), 0)
+			# fired it, never whoever happens to be slot zero. Expire if its
+			# owner slot is invalid or no longer LIVE.
+			var anchor := _owner_slot(_proj_owner[i])
+			if anchor < 0 or slot_state[anchor] != SlotState.LIVE:
+				projectiles.state[i] = Population.DEAD
+				continue
 			var or_r := _resolved(_proj_owner[i])
 			var dist := or_r.radius if or_r != null and or_r.radius > 0.0 else 92.0
 			projectiles.pos[i] = player_pos[anchor] + DetMath.unit(_orbit_phase[i]) * dist
 			continue
-		# Mines sit still until something is close enough, then go off.
+		# Mines sit still; fuse ages here and proximity detonation runs in
+		# _step3b_post_grid against the fresh current-tick grid.
 		if _mine_left[i] > 0.0:
 			_mine_left[i] -= dt
 			if _mine_left[i] <= 0.0:
 				projectiles.state[i] = Population.DEAD
-				continue
-			if grid.query_radius_into(projectiles.pos[i], MINE_TRIGGER, _buf,
-					Grid.M_ENEMY) > 0:
-				# Owner into a local and guarded FIRST: the subscript is
-				# evaluated before the call, and `resolved` shrinks whenever a
-				# card recompiles, so an in-flight mine can outlive its index.
-				var mo := _resolved(_proj_owner[i])
-				_detonate(i, mo.radius if mo != null else 0.0)
 			continue
 		var pe := _proj_owner[i]
 		var pr := _resolved(pe)
 		if pr != null and pr.homing > 0.0:
 			var tj := _proj_target[i]
 			_proj_reacquire[i] = maxf(0.0, _proj_reacquire[i] - dt)
-			# Re-acquire when the bound target has died or its slot recycled.
-			if _proj_reacquire[i] <= 0.0 and (tj < 0 or tj >= enemies.count \
-					or enemies.generation[tj] != _proj_target_gen[i] \
-					or enemies.state[tj] != Population.ALIVE):
-				tj = _pick_target(HOMING_REACQUIRE, pr.targeting,
-					projectiles.pos[i])
-				_proj_target[i] = tj
-				_proj_target_gen[i] = enemies.generation[tj] if tj >= 0 else -1
-				# A miss backs off. Without it a homing shot over cleared ground
-				# re-runs the grid query every tick, for every such projectile —
-				# the exact per-tick cost the binding exists to avoid.
-				if tj < 0:
-					_proj_reacquire[i] = HOMING_RETRY
-			if tj >= 0:
+			# Steer toward a valid bound target; re-acquisition runs in
+			# _step3b_post_grid once this tick's grid is built.
+			if tj >= 0 and tj < enemies.count \
+					and enemies.generation[tj] == _proj_target_gen[i] \
+					and enemies.state[tj] == Population.ALIVE:
 				# DetMath, not Vector2.angle()/rotated(): those call sinf/cosf/
 				# atan2f on real_t (float32), which is why this is the ONE site
 				# the cross-architecture probe caught. Measured: rotated()
@@ -3036,54 +3025,28 @@ func _step2_integrate(dt: float) -> void:
 			_expire_projectile(i)
 	for i in botnet.count:
 		_botnet_life[i] -= dt
-	# _age_fx is NOT called here. It ages presentation, so it belongs above the
-	# tick guard with the rest of it — called from _present() on the unscaled
-	# clock. Aging it here froze every effect the instant the run ended.
-	# The magnet, by GRID QUERY from each LIVE slot rather than a pass over every
-	# shard: at the shard cap a per-shard scan was a measurable slice of the
-	# tick, and only the shards inside a player's reach can move. The grid is
-	# last tick's — rebuilt in step 3 — which is exact for shards (only this
-	# magnet moves them) and one tick late for a shard dropped this tick, which
-	# nobody can see. A shard inside two players' reach still goes to the
-	# NEAREST, as it always did.
-	var nlive := _live_pos.size()
+	# Global magnet pickup (does not query grid). If the holder left or died,
+	# drop the magnet immediately so teammates' normal shard pull resumes.
 	if _magnet_timer > 0.0:
-		_magnet_timer = maxf(0.0, _magnet_timer - dt)
-		if _magnet_timer <= 0.0:
+		if not _is_live(_magnet_slot):
+			_magnet_timer = 0.0
 			_magnet_slot = -1
-		elif _is_live(_magnet_slot) and shards.count > 0:
-			var mp := player_pos[_magnet_slot]
-			for si in shards.count:
-				if shards.state[si] != Population.ALIVE:
-					continue
-				var md_v := mp - shards.pos[si]
-				var mdist := md_v.length()
-				if mdist > 0.01:
-					shards.pos[si] += (md_v / mdist) * minf(620.0 * dt, mdist)
-	elif nlive > 0 and shards.count > 0:
-		for k in nlive:
-			var ms: int = _live_of[k]
-			var sp := _live_pos[k]
-			var reach := pickup_radius[ms] * 2.2
-			var n := grid.query_radius_into(sp, reach, _buf, Grid.M_SHARD)
-			for j in mini(n, _buf.size()):
-				var si := Grid.index_of(_buf[j])
-				if si >= shards.count:
-					continue
-				var spos := shards.pos[si]
-				var mine := true
-				var md := spos.distance_squared_to(sp)
-				for k2 in nlive:
-					if k2 != k and spos.distance_squared_to(_live_pos[k2]) < md:
-						mine = false
-						break
-				if not mine:
-					continue
-				var d := sp - spos
-				if d.length() < reach:
-					shards.pos[si] += d.normalized() * 300.0 * dt
+		else:
+			_magnet_timer = maxf(0.0, _magnet_timer - dt)
+			if _magnet_timer <= 0.0:
+				_magnet_slot = -1
+			elif shards.count > 0:
+				var mp := player_pos[_magnet_slot]
+				for si in shards.count:
+					if shards.state[si] != Population.ALIVE:
+						continue
+					var md_v := mp - shards.pos[si]
+					var mdist := md_v.length()
+					if mdist > 0.01:
+						shards.pos[si] += (md_v / mdist) * minf(620.0 * dt, mdist)
 	if tick % 30 == 0 and shards.count > SHARD_MERGE_THRESHOLD:
 		_merge_shards()
+	return skill_aoe_mask
 
 func _collect_pickup(s: int, kind: int) -> void:
 	var origin := player_pos[s]
@@ -3379,6 +3342,78 @@ func _step3_rebuild() -> void:
 	_skips[Grid.Pop.ENEMY] = _no_grid
 	grid.set_window(_party_window())
 	grid.rebuild(_pos_arrays, _counts, _skips)
+
+## Grid-reading actions split out of _step2_integrate so NOTHING in the tick
+## reads `grid` before _step3_rebuild(). That makes `grid` pure intra-tick
+## derived state: zero stale pre-recycle indices and zero post-restore desync.
+func _step3b_post_grid(dt: float, skill_aoe_mask: int) -> void:
+	for s in SessionRules.MAX_PLAYERS:
+		if slot_state[s] != SlotState.LIVE:
+			continue
+		if (skill_aoe_mask & (1 << s)) != 0 and _skill_cd[s] <= 0.0:
+			_activate_skill(s)
+		if phase == Phase.FIGHTING and _program[s] == "virus":
+			_virus_aura_acc[s] += dt
+			if _virus_aura_acc[s] >= 0.5:
+				_virus_aura_acc[s] -= 0.5
+				var origin := player_pos[s]
+				var r2 := 110.0 * 110.0
+				var gid := _gid(s, 0)
+				var vn := grid.query_radius_into(origin, 110.0, _buf, Grid.M_ENEMY)
+				for k in mini(vn, _buf.size()):
+					var e := Grid.index_of(_buf[k])
+					if e < 0 or e >= enemies.count or enemies.state[e] != Population.ALIVE:
+						continue
+					if _arriving[e] > 0.0 or _submerged[e] != 0 or _boss_shielded(e):
+						continue
+					if enemies.pos[e].distance_squared_to(origin) <= r2:
+						queue.append(HitQueue.Kind.CORRUPTION, gid, e, enemies.generation[e], 1.25)
+	for i in projectiles.count:
+		if projectiles.state[i] != Population.ALIVE:
+			continue
+		if _mine_left[i] > 0.0:
+			if grid.query_radius_into(projectiles.pos[i], MINE_TRIGGER, _buf,
+					Grid.M_ENEMY) > 0:
+				var mo := _resolved(_proj_owner[i])
+				_detonate(i, mo.radius if mo != null else 0.0)
+			continue
+		if _orbit_left[i] > 0.0:
+			continue
+		var pe := _proj_owner[i]
+		var pr := _resolved(pe)
+		if pr != null and pr.homing > 0.0 and _proj_reacquire[i] <= 0.0:
+			var tj := _proj_target[i]
+			if tj < 0 or tj >= enemies.count \
+					or enemies.generation[tj] != _proj_target_gen[i] \
+					or enemies.state[tj] != Population.ALIVE:
+				tj = _pick_target(HOMING_REACQUIRE, pr.targeting, projectiles.pos[i])
+				_proj_target[i] = tj
+				_proj_target_gen[i] = enemies.generation[tj] if tj >= 0 else -1
+				if tj < 0:
+					_proj_reacquire[i] = HOMING_RETRY
+	var nlive := _live_pos.size()
+	if _magnet_timer <= 0.0 and nlive > 0 and shards.count > 0:
+		for k in nlive:
+			var ms: int = _live_of[k]
+			var sp := _live_pos[k]
+			var reach := pickup_radius[ms] * 2.2
+			var n := grid.query_radius_into(sp, reach, _buf, Grid.M_SHARD)
+			for j in mini(n, _buf.size()):
+				var si := Grid.index_of(_buf[j])
+				if si >= shards.count or shards.state[si] != Population.ALIVE:
+					continue
+				var spos := shards.pos[si]
+				var mine := true
+				var md := spos.distance_squared_to(sp)
+				for k2 in nlive:
+					if k2 != k and spos.distance_squared_to(_live_pos[k2]) < md:
+						mine = false
+						break
+				if not mine:
+					continue
+				var d := sp - spos
+				if d.length() < reach:
+					shards.pos[si] += d.normalized() * 300.0 * dt
 
 ## The world rectangle the spatial grid covers this tick: the bounding box of
 ## every LIVE slot grown by half a GRID_WINDOW on every side, never smaller than
@@ -3915,10 +3950,16 @@ func _step6_detect(dt: float) -> void:
 			if n3 > 0:
 				var t = enemy_types[enemies.type_index[Grid.index_of(_buf[0])]]
 				_damage_player(s, t.contact_damage * SessionRules.security_dmg_mult(security_level))
-		var n4 := grid.query_radius_into(lp, pickup_radius[s], _buf, Grid.M_SHARD)
+		var pr := pickup_radius[s]
+		var pr2 := pr * pr
+		# Pad broadphase query by 12 px to cover shards pulled toward the player
+		# in _step3b_post_grid after _step3_rebuild, then verify exact distance.
+		var n4 := grid.query_radius_into(lp, pr + 12.0, _buf, Grid.M_SHARD)
 		for k in mini(n4, _buf.size()):
 			var sj := Grid.index_of(_buf[k])
-			if shards.state[sj] != Population.ALIVE:
+			if sj >= shards.count or shards.state[sj] != Population.ALIVE:
+				continue
+			if shards.pos[sj].distance_squared_to(lp) > pr2:
 				continue
 			shards.state[sj] = Population.DEAD
 			_gain_xp(maxi(1, roundi(shards.integrity[sj])), s)
@@ -4004,6 +4045,9 @@ func _heal_player(slot: int, amount: float) -> void:
 func _die(slot: int) -> void:
 	player_health[slot] = 0.0
 	slot_state[slot] = SlotState.DEAD
+	if _magnet_slot == slot:
+		_magnet_slot = -1
+		_magnet_timer = 0.0
 	# A dead slot cannot hold a round open: its offers resolve to their first
 	# option at once.
 	_resolve_offer_on_slot_exit(slot)
@@ -4079,6 +4123,7 @@ func _relocate_enemy(i: int, last: int) -> void:
 func _spawn_enemy_state(i: int, hp: float,
 		behaviour: int = EnemyTable.Behaviour.CHASE) -> void:
 	_worm_id[i] = 0
+	_worm_seg[i] = 0
 	_enemy_target[i] = -1
 	_clear_slow(i)
 	_clear_ai(i)
@@ -4920,9 +4965,13 @@ func _step2d_collapse(dt: float) -> void:
 		if slot_state[s] == SlotState.LIVE and not won \
 				and terrain.is_void(player_pos[s]):
 			_die(s)
-	# Anything still out there goes with it.
+	# Anything still out there goes with it. A voided worm head also retires
+	# its remaining body segments and trail so no orphaned chain lingers.
+	var orphaned_worms := {}
 	for i in range(enemies.count - 1, -1, -1):
 		if terrain.is_void(enemies.pos[i]):
+			if _worm_id[i] != 0 and _worm_seg[i] == 0:
+				orphaned_worms[_worm_id[i]] = true
 			# Reverse iteration does NOT make this tail-only: the predicate is
 			# conditional, so a middle enemy in the void is despawned and the
 			# tail swaps down over it. This site relocated nothing at all, which
@@ -4930,6 +4979,14 @@ func _step2d_collapse(dt: float) -> void:
 			# every parallel array.
 			_relocate_enemy(i, enemies.count - 1)
 			enemies.despawn(i)
+	if not orphaned_worms.is_empty():
+		for i in range(enemies.count - 1, -1, -1):
+			if orphaned_worms.has(_worm_id[i]):
+				_relocate_enemy(i, enemies.count - 1)
+				enemies.despawn(i)
+		for wid in orphaned_worms:
+			_worm_trail.erase(wid)
+			_worm_cursor.erase(wid)
 
 ## Blocks are only live while you are fighting. Not during the collapse: the walk
 ## to the gate is already the objective, and a second one competing with it makes
@@ -5131,6 +5188,10 @@ func _advance_subnet() -> void:
 			player_health[s] = cap * 0.50
 			_low_armed[s] = 1
 			player_iframe[s] = IFRAMES
+			if lockstep != null:
+				for pt in range(lockstep.executed, lockstep.executed + lockstep.delay):
+					if not lockstep.has_record(s, pt):
+						lockstep.prime_slot(s, pt, pt)
 	director.reset()
 	director.rate_mult = _compute_rate_mult()
 	_refresh_thresholds()
@@ -7081,10 +7142,17 @@ func _derived_set(key: String, prop: String, v) -> void:
 ## parallel arrays into the apply pass.
 func _derived_valid(prop: String, v) -> bool:
 	var cur: Variant = _derived_get("", prop)
-	if prop == "@gate_open" or prop == "@milli":
-		return typeof(v) == typeof(cur) and (prop == "@milli" or v.size() <= 2)
+	if prop == "@gate_open":
+		return typeof(v) == typeof(cur) and v.size() <= 2
+	if prop == "@milli":
+		if typeof(v) != typeof(cur) or v.size() != cur.size():
+			return false
+		for m in v:
+			if m < 0:
+				return false
+		return true
 	if prop == "@ring":
-		return typeof(v) == TYPE_DICTIONARY
+		return Lockstep.validate_window(v)
 	if prop == "@caches":
 		return typeof(v) == TYPE_DICTIONARY and ArenaCaches.validate_state(v)
 	if typeof(v) != TYPE_ARRAY or v.size() != cur.size():
@@ -7094,8 +7162,18 @@ func _derived_valid(prop: String, v) -> bool:
 			return false
 	match prop:
 		"@worms":
-			return v[0].size() == v[1].size() \
-				and v[2].size() == v[0].size() * WORM_TRAIL_LEN
+			if v[0].size() != v[1].size() or v[2].size() != v[0].size() * WORM_TRAIL_LEN:
+				return false
+			for wid in v[0]:
+				if wid <= 0:
+					return false
+			for cursor in v[1]:
+				if cursor < 0 or cursor >= WORM_TRAIL_LEN:
+					return false
+			for pt in v[2]:
+				if not (pt as Vector2).is_finite():
+					return false
+			return true
 		"@loadouts":
 			if v[0].size() != cur[0].size() or v[1].size() != cur[1].size() \
 					or v[2].size() != cur[2].size():
@@ -7558,7 +7636,7 @@ func _step_network_ops(dt: float) -> void:
 		for s in linked:
 			player_shield[s] = maxf(player_shield[s], minf(18.0, player_shield[s] + 2.0 * linked.size()))
 		for i in enemies.count:
-			if _arriving[i] > 0.0 or _submerged[i] != 0:
+			if enemies.state[i] != Population.ALIVE or _arriving[i] > 0.0 or _submerged[i] != 0 or _boss_shielded(i):
 				continue
 			if enemies.pos[i].distance_squared_to(ops_pos) <= RELAY_RADIUS * RELAY_RADIUS:
 				queue.append(HitQueue.Kind.DAMAGE, -1, i, enemies.generation[i], 6.0 * linked.size())

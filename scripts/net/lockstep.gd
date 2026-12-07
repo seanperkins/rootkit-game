@@ -353,12 +353,10 @@ func snapshot_window(after_tick: int) -> Dictionary:
 		"moves": moves, "aims": aims, "cards": cards, "targets": targets,
 		"offers": offers, "flags": flags}
 
-## Merge a snapshot window into the ring WITHOUT overwriting any record already
-## present — a cell whose record arrived on channel 0 while the snapshot was in
-## flight on channel 1 is kept, because a record delivered once is never lost.
-## Records outside (after_tick, after_tick + delay] or the ring window are
-## ignored. Returns false on a malformed window rather than mutating partially.
-func merge_window(raw, after_tick: int) -> bool:
+## Validate the shape and equal parallel-array lengths of a serialized snapshot
+## ring window without mutating anything. Used by run.gd's transactional
+## pre-write check so a malformed `@ring` never lands after Pass 3 writes.
+static func validate_window(raw) -> bool:
 	if typeof(raw) != TYPE_DICTIONARY:
 		return false
 	var raw_ticks = raw.get("ticks", null)
@@ -378,18 +376,41 @@ func merge_window(raw, after_tick: int) -> bool:
 			or typeof(raw_offers) != TYPE_PACKED_INT32_ARRAY \
 			or typeof(raw_flags) != TYPE_PACKED_BYTE_ARRAY:
 		return false
-	var ticks: PackedInt32Array = raw_ticks
-	var slots: PackedInt32Array = raw_slots
+	var n: int = (raw_ticks as PackedInt32Array).size()
+	if n > RING * SessionRules.MAX_PLAYERS:
+		return false
 	var moves: PackedVector2Array = raw_moves
 	var aims: PackedVector2Array = raw_aims
-	var cards: PackedInt32Array = raw_cards
-	var targets: PackedInt32Array = raw_targets
-	var offers: PackedInt32Array = raw_offers
-	var flags: PackedByteArray = raw_flags
-	var n: int = ticks.size()
-	if slots.size() != n or moves.size() != n or aims.size() != n or cards.size() != n \
-			or targets.size() != n or offers.size() != n or flags.size() != n:
+	if (raw_slots as PackedInt32Array).size() != n \
+			or moves.size() != n \
+			or aims.size() != n \
+			or (raw_cards as PackedInt32Array).size() != n \
+			or (raw_targets as PackedInt32Array).size() != n \
+			or (raw_offers as PackedInt32Array).size() != n \
+			or (raw_flags as PackedByteArray).size() != n:
 		return false
+	for k in n:
+		if not moves[k].is_finite() or not aims[k].is_finite():
+			return false
+	return true
+
+## Merge a snapshot window into the ring WITHOUT overwriting any record already
+## present — a cell whose record arrived on channel 0 while the snapshot was in
+## flight on channel 1 is kept, because a record delivered once is never lost.
+## Records outside (after_tick, after_tick + delay] or the ring window are
+## ignored. Returns false on a malformed window rather than mutating partially.
+func merge_window(raw, after_tick: int) -> bool:
+	if not validate_window(raw):
+		return false
+	var ticks: PackedInt32Array = raw["ticks"]
+	var slots: PackedInt32Array = raw["slots"]
+	var moves: PackedVector2Array = raw["moves"]
+	var aims: PackedVector2Array = raw["aims"]
+	var cards: PackedInt32Array = raw["cards"]
+	var targets: PackedInt32Array = raw["targets"]
+	var offers: PackedInt32Array = raw["offers"]
+	var flags: PackedByteArray = raw["flags"]
+	var n: int = ticks.size()
 	for k in n:
 		var t: int = ticks[k]
 		var slot: int = slots[k]
