@@ -178,3 +178,29 @@ skill={
 , Object(InputEventJoypadButton,"button_index":2,"pressed":false,"script":null)
 ]
 }
+; Draft shortcuts, quick-peek and the radar. The two draft shortcuts sit on the
+; analog triggers, so ui.gd edge-gates them: one pull is one press.
+reroll={
+"deadzone": 0.5,
+"events": [Object(InputEventKey,"physical_keycode":70,"pressed":false,"echo":false,"script":null)
+, Object(InputEventJoypadMotion,"axis":4,"axis_value":1.0,"script":null)
+]
+}
+banish={
+"deadzone": 0.5,
+"events": [Object(InputEventKey,"physical_keycode":88,"pressed":false,"echo":false,"script":null)
+, Object(InputEventJoypadMotion,"axis":5,"axis_value":1.0,"script":null)
+]
+}
+peek={
+"deadzone": 0.5,
+"events": [Object(InputEventKey,"physical_keycode":4194306,"pressed":false,"echo":false,"script":null)
+, Object(InputEventJoypadButton,"button_index":4,"pressed":false,"script":null)
+]
+}
+radar={
+"deadzone": 0.5,
+"events": [Object(InputEventKey,"physical_keycode":77,"pressed":false,"echo":false,"script":null)
+, Object(InputEventJoypadButton,"button_index":8,"pressed":false,"script":null)
+]
+}

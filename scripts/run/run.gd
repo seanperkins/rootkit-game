@@ -6475,10 +6475,11 @@ func _draw_chunk(at: Vector2, drop: float, fade: float) -> void:
 	var g01 := to_iso(at + Vector2(0.0, CELL)) + d
 	# Reddened, because the arena is: these are pieces of the floor the player
 	# has been watching go hot for the whole countdown.
-	var top := Color(0.20, 0.09, 0.10, 0.85 * fade)
-	var near := Color(0.13, 0.05, 0.06, 0.85 * fade)
-	var side := Color(0.08, 0.03, 0.04, 0.85 * fade)
-	var edge := Color(1.1, 0.30, 0.28, 0.75 * fade)
+	var pal := SubnetPalette.for_subnet(maxi(subnet, 1))
+	var top := Color(pal["chunk_top"], 0.85 * fade)
+	var near := Color(pal["chunk_near"], 0.85 * fade)
+	var side := Color(pal["chunk_side"], 0.85 * fade)
+	var edge := Color(pal["chunk_edge"], 0.75 * fade)
 	draw_colored_polygon(PackedVector2Array([g01, g11, g11 + up, g01 + up]), near)
 	draw_colored_polygon(PackedVector2Array([g10, g11, g11 + up, g10 + up]), side)
 	draw_colored_polygon(PackedVector2Array([

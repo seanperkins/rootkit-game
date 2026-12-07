@@ -348,6 +348,7 @@ func aim_assist_stages_the_nearest() -> void:
 
 func comfort_prefs() -> void:
 	var prefs: Dictionary = SaveGame.load_state()["prefs"]
+	var saved := prefs.duplicate()
 	prefs["flash_intensity"] = "loud"
 	prefs["ally_fx_opacity"] = NAN
 	var r: Node2D = await _run(false, 2)
@@ -390,8 +391,10 @@ func comfort_prefs() -> void:
 		_check_true("a slowed enemy frosts", frosted.b > plain.b)
 	else:
 		print("  skip  frost tint — no renderer to read colours back from")
+	# Restored, not erased: every later run builds a settings panel that reads
+	# both keys, and a sanitised save always holds them.
 	for key in ["flash_intensity", "ally_fx_opacity"]:
-		prefs.erase(key)
+		prefs[key] = saved[key]
 	await _done(r, "comfort_prefs")
 
 func presentation_is_not_hashed() -> void:

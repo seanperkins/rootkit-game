@@ -10,6 +10,16 @@ const BADGE_MUTED_CYAN := Color(0.45, 0.78, 0.85)
 const DECLINE_BASE := " Decline (+25 salvage)"
 const DRAFT_CARDS_BASE := " Draft cards"
 const FUSION_ALERT_SECONDS := 2.8
+## The micro-tip strip: bottom centre in combat, clear of every HUD block and of
+## the wave-theatre alert; beside the action buttons while an offer is open.
+const TIP_RECT := Rect2(360, 540, 560, 48)
+const TIP_OVERLAY_POS := Vector2(620, 638)
+const TIP_SECONDS := 7.0
+const TIP_POLL_SECONDS := 0.5
+## Draft shortcuts on analog triggers; edge-gated through _nav_held.
+const SHORTCUT_ACTIONS := ["reroll", "banish"]
+## InputPrompts has no `recipes` row; same DeviceKind order as its LABELS.
+const RECIPES_LABELS := ["R", "Y", "TRIANGLE", "NORTH"]
 
 ## Polled from the Updater autoload each _refresh, when it exists. A
 ## SceneTree-based suite has none, so a driver sets this directly instead —
@@ -84,6 +94,27 @@ var _route_screen := false
 var _route_status: Label
 var _end: Control
 var _end_button: Button
+## Tactical HUD (untyped: loaded by path), inspectors and the Test Bench drawer.
+var _pips
+var _radar
+var _inspector: RunInspector
+var _peek: RunInspector
+var _drawer: SandboxDrawer
+var _presume: Button
+var _psettings: Button
+## The InputPrompts device the on-screen strings were last written for, and which
+## overlay title is up, so a device change can rewrite it in place.
+var _prompt_device := -1
+var _title_kind := ""
+## First-run micro-tips. Off headless: nobody sees them there, and a suite or a
+## probe must not spend them in a real save. A driver sets this directly.
+var tips_enabled := DisplayServer.get_name() != "headless"
+var _tip_panel: PanelContainer
+var _tip_title: Label
+var _tip_body: Label
+var _tip_queue: Array[StringName] = []
+var _tip_left := 0.0
+var _tip_poll_left := 0.0
 
 func bind(r: Node2D) -> void:
 	run = r
@@ -98,6 +129,7 @@ func bind(r: Node2D) -> void:
 	run.run_ended.connect(_on_end)
 	run.stats_changed.connect(_refresh)
 	_bind_updater()
+	_sync_prompts()
 	_refresh()
 
 ## The in-game version tag. A check can complete WHILE already in a run (the
@@ -141,6 +173,13 @@ func _build() -> void:
 	_chrome.set_script(load("res://scripts/ui/hud_chrome.gd"))
 	_chrome.run = run
 	_hud.add_child(_chrome)
+
+	_pips = load("res://scripts/ui/edge_pips.gd").new()
+	_hud.add_child(_pips)
+	_pips.bind(run)
+	_radar = load("res://scripts/ui/wireframe_radar.gd").new()
+	_hud.add_child(_radar)
+	_radar.bind(run)
 
 	var status := _mono(13)
 	status.name = "Status"
@@ -309,6 +348,19 @@ func _build() -> void:
 	_hud.add_child(_vignette)
 	_hud.move_child(_vignette, 0) # damage tint belongs behind instruments
 
+	# Below every modal: an offer, the pause screen and the summary cover both.
+	if run != null and run.sandbox_mode:
+		_drawer = SandboxDrawer.new()
+		add_child(_drawer)
+		_drawer.bind(run)
+	_peek = RunInspector.new()
+	_peek.set_peek_mode(true)
+	_peek.position = ((Vector2(1280, 720) - RunInspector.PANEL_SIZE) * 0.5).floor()
+	_peek.size = RunInspector.PANEL_SIZE
+	_peek.visible = false
+	add_child(_peek)
+	_peek.bind(run)
+
 	_overlay = Control.new()
 	_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
 	_overlay.visible = false
@@ -320,7 +372,8 @@ func _build() -> void:
 	scrim.color = Color(0, 0, 0, 0.72)
 	_overlay.add_child(scrim)
 
-	var title := _mono(20)
+	# 16, not 20: the title carries the whole button legend for any device.
+	var title := _mono(16)
 	title.name = "Title"
 	title.text = "  LEVEL UP  ::  select module"
 	title.position = Vector2(60, 46)
@@ -399,6 +452,29 @@ func _build() -> void:
 	_recipes.add_child(scroll)
 	_overlay.add_child(_recipes)
 
+	# The micro-tip strip: above the offer scrim, below pause. Takes no input.
+	_tip_panel = PanelContainer.new()
+	_tip_panel.name = "Tip"
+	_tip_panel.theme = TerminalStyle.build_theme()
+	_tip_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var tip_style := TerminalStyle.panel_style(BADGE_CYAN, Color(0.015, 0.035, 0.045, 0.94))
+	tip_style.set_content_margin_all(6)
+	_tip_panel.add_theme_stylebox_override("panel", tip_style)
+	_tip_panel.position = TIP_RECT.position
+	_tip_panel.size = TIP_RECT.size
+	_tip_panel.visible = false
+	var tip_stack := VBoxContainer.new()
+	tip_stack.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	tip_stack.add_theme_constant_override("separation", 1)
+	_tip_panel.add_child(tip_stack)
+	_tip_title = _mono(11)
+	_tip_title.add_theme_color_override("font_color", BADGE_CYAN)
+	tip_stack.add_child(_tip_title)
+	_tip_body = _mono(11)
+	_tip_body.clip_text = true
+	tip_stack.add_child(_tip_body)
+	add_child(_tip_panel)
+
 	# The pause panel. Its own screen, driven by run.user_paused rather than
 	# run.paused — the modal-offer flag has four unconditional clearers, and
 	# sharing it would let a card decline release a pause it never took.
@@ -419,11 +495,11 @@ func _build() -> void:
 	ptitle.text = "  SUSPENDED"
 	pcol.add_child(ptitle)
 	var presume := Button.new()
-	presume.text = " resume   [esc]"
+	_presume = presume
 	presume.custom_minimum_size = Vector2(260, 34)
 	presume.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	presume.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	presume.focus_mode = Control.FOCUS_NONE
+	presume.focus_mode = Control.FOCUS_ALL
 	pcol.add_child(presume)
 	presume.pressed.connect(_toggle_pause)
 	var pabandon := Button.new()
@@ -431,9 +507,15 @@ func _build() -> void:
 	pabandon.custom_minimum_size = Vector2(260, 34)
 	pabandon.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	pabandon.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	pabandon.focus_mode = Control.FOCUS_NONE
+	pabandon.focus_mode = Control.FOCUS_ALL
 	pcol.add_child(pabandon)
 	pabandon.pressed.connect(_abandon)
+
+	_inspector = RunInspector.new()
+	_inspector.position = Vector2(340, 40)
+	_inspector.size = RunInspector.PANEL_SIZE
+	_pause_panel.add_child(_inspector)
+	_inspector.bind(run)
 
 	# The same panel the shell uses. A second settings screen for the same four
 	# values would be a second thing to keep in sync.
@@ -445,7 +527,8 @@ func _build() -> void:
 	psettings.custom_minimum_size = Vector2(260, 34)
 	psettings.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	psettings.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	psettings.focus_mode = Control.FOCUS_NONE
+	psettings.focus_mode = Control.FOCUS_ALL
+	_psettings = psettings
 	pcol.add_child(psettings)
 	psettings.pressed.connect(_settings.open)
 
@@ -547,13 +630,14 @@ func _refresh() -> void:
 	var s_active: bool = run.skill_is_active(ls)
 	var s_cd: float = run.skill_cd_remaining(ls)
 	var skill_state := 2 if s_active else (0 if s_cd <= 0.0 else 1)
+	var skill_key := InputPrompts.label(&"skill")
 	var skill_text: String
 	if s_active:
-		skill_text = "[SPACE/SHIFT] %s: ACTIVE" % s_name
+		skill_text = "[%s] %s: ACTIVE" % [skill_key, s_name]
 	elif s_cd <= 0.0:
-		skill_text = "[SPACE/SHIFT] %s: READY" % s_name
+		skill_text = "[%s] %s: READY" % [skill_key, s_name]
 	else:
-		skill_text = "[SPACE/SHIFT] %s: %.1fs" % [s_name, s_cd]
+		skill_text = "[%s] %s: %.1fs" % [skill_key, s_name, s_cd]
 	if _lbl_skill.text != skill_text:
 		_lbl_skill.text = skill_text
 	if skill_state != _last_skill_state:
@@ -950,6 +1034,7 @@ func _on_cards(cards: Array) -> void:
 	_cards_data = cards
 	_show_cards()
 	_overlay.visible = true
+	queue_tip(&"draft_basics", true)
 
 func _show_cards() -> void:
 	var saved_cards := _cards_data
@@ -959,8 +1044,7 @@ func _show_cards() -> void:
 	_set_decline_base(DECLINE_BASE)
 	_reroll.visible = true
 	_decline.visible = true
-	_overlay.get_node("Title").text = \
-		"  LEVEL UP  ::  arrows to choose, enter to place, r for recipes, esc to decline"
+	_set_title("cards")
 	var row: HBoxContainer = card_row()
 	for ci in _cards_data.size():
 		var entry: Array = _cards_data[ci]
@@ -1044,6 +1128,7 @@ func _on_waiting(unresolved: int) -> void:
 	if unresolved <= 0:
 		return
 	_decline.visible = false
+	_title_kind = ""
 	_overlay.get_node("Title").text = "  waiting for %d…" % unresolved
 	_overlay.visible = true
 
@@ -1053,8 +1138,8 @@ func _on_fusion(matches: Array) -> void:
 	_reroll.visible = false
 	_decline.visible = true
 	_set_decline_base(DRAFT_CARDS_BASE if (run != null and run.is_round_fusion_open()) else DECLINE_BASE)
-	_overlay.get_node("Title").text = \
-		"  FUSION  ::  arrows to choose, enter to compile, esc to decline"
+	_set_title("fusion")
+	queue_tip(&"fusion_ready", true)
 	var row: HBoxContainer = card_row()
 	for i in matches.size():
 		var ei: int = matches[i][0]
@@ -1885,8 +1970,12 @@ func _mark(b: Button, on: bool) -> void:
 ## confirm or decline a level-up — unable to operate the build system the game
 ## is named for.
 func _input(e: InputEvent) -> void:
+	InputPrompts.observe(e,
+		Input.get_joy_name(e.device) if InputPrompts.is_joy_event(e) else "")
+	_sync_prompts()
 	if e.is_echo():
 		return
+	var shortcut := _shortcut_edge(e)
 	var handled := true
 	if e.is_action_pressed("restart") and _end.visible:
 		_restart()
@@ -1898,6 +1987,14 @@ func _input(e: InputEvent) -> void:
 			and run != null and run._session != null \
 			and run._session.role != NetworkSession.Role.SOLO:
 		_toggle_netinfo()
+	elif e.is_action_pressed("radar") and not _end.visible \
+			and (_settings == null or not _settings.visible):
+		_toggle_radar()
+	elif _drawer != null and e.is_action_pressed("recipes") and not _overlay.visible \
+			and not _end.visible and not _pause_panel.visible and not _settings.visible:
+		# No draft ever opens in the bench, so the recipes button is free to hand
+		# keyboard / pad focus to the drawer and take it back.
+		_drawer.set_engaged(not _drawer.engaged)
 	elif _recipes != null and _recipes.visible:
 		if e.is_action_pressed("recipes"):
 			_toggle_recipes()
@@ -1928,8 +2025,12 @@ func _input(e: InputEvent) -> void:
 				_nav_move(nav)
 		elif e.is_action_pressed("confirm"):      _activate()
 		elif e.is_action_pressed("recipes"):      _toggle_recipes()
+		elif shortcut == "reroll":                _reroll_shortcut()
+		elif shortcut == "banish":                _banish_shortcut()
 		else:                                     handled = false
-	elif e.is_action_pressed("confirm") and run != null and run.cycle_spectate():
+	# A confirm over pause or settings belongs to the focused button.
+	elif e.is_action_pressed("confirm") and not _settings.visible \
+			and not _pause_panel.visible and run != null and run.cycle_spectate():
 		# No offer owns confirm: a spectator looks through the next LIVE slot.
 		pass
 	else:
@@ -1978,6 +2079,8 @@ func _route_cancel() -> void:
 		_recipes.visible = false
 	elif _pause_panel != null and _pause_panel.visible:
 		_toggle_pause()
+	elif _drawer != null and _drawer.engaged:
+		_drawer.set_engaged(false)
 	# `run.paused`, not `_overlay.visible`: the overlay is hidden by _process,
 	# one frame AFTER the decline clears the flag, so keying off visibility made
 	# a second cancel in the same frame decline again instead of pausing.
@@ -1997,16 +2100,168 @@ func _on_settings_closed() -> void:
 	var p := SaveGame.prefs()
 	run._shake_pref = float(p.get("shake", 1.0))
 	run._numbers_pref = float(p.get("damage_numbers", 1.0)) > 0.5
+	run.refresh_comfort_prefs()
+	_radar.bind(run)
+	if _pause_panel.visible:
+		_psettings.grab_focus()
 
 func _toggle_pause() -> void:
 	if run == null:
 		return
 	run.user_paused = not run.user_paused
 	_pause_panel.visible = run.user_paused
+	if run.user_paused:
+		if _drawer != null:
+			_drawer.set_engaged(false)
+		_presume.grab_focus()
 
 func _toggle_netinfo() -> void:
 	_net_shown = not _net_shown
 	_net_panel.visible = _net_shown
+
+# ------------------------------------------------------------------ prompts ---
+
+## Rewrite every on-screen button name when the device changes. Compared against
+## what is shown, not observe()'s return: the settings panel is a child and sees
+## each event first.
+func _sync_prompts() -> void:
+	var kind := InputPrompts.device()
+	if kind == _prompt_device or _presume == null:
+		return
+	_prompt_device = kind
+	_presume.text = " resume   [%s]" % InputPrompts.label(&"pause")
+	if _drawer != null:
+		_drawer.set_hint(RECIPES_LABELS[kind])
+	if _title_kind != "":
+		_set_title(_title_kind)
+	if run != null:
+		_refresh()
+
+func _set_title(kind: String) -> void:
+	_title_kind = kind
+	var text := ""
+	match kind:
+		"cards":
+			text = "  LEVEL UP  ::  %s   [%s] recipes   %s" % [
+				InputPrompts.footer([[&"move", "choose"], [&"accept", "place"],
+					[&"reroll", "reroll"], [&"banish", "banish"]]),
+				RECIPES_LABELS[InputPrompts.device()],
+				InputPrompts.hint(&"cancel", "decline")]
+		"fusion":
+			text = "  FUSION  ::  " + InputPrompts.footer([[&"move", "choose"],
+				[&"accept", "compile"], [&"cancel", "decline"]])
+		"route":
+			text = "  SELECT DESTINATION / SUBNET %02d  ::  most votes win; tied leaders draw   %s" % [
+				run.subnet + 1,
+				InputPrompts.footer([[&"move", "choose"], [&"accept", "vote"]])]
+	_overlay.get_node("Title").text = text
+
+# ---------------------------------------------------------------- shortcuts ---
+
+## "reroll" / "banish" on a fresh press, "" otherwise. A trigger pull arrives as
+## several motion events that all read as pressed; only the first one counts,
+## and the next needs a release. Tracked on every screen, so a trigger already
+## held when an offer opens spends nothing.
+func _shortcut_edge(e: InputEvent) -> String:
+	for a in SHORTCUT_ACTIONS:
+		if e.is_action_released(a):
+			_nav_held[a] = false
+		elif e.is_action_pressed(a):
+			var repeat: bool = e is InputEventJoypadMotion and _nav_held.get(a, false)
+			_nav_held[a] = true
+			if not repeat:
+				return a
+	return ""
+
+## Through the buttons' own signals, like Enter, so there is one path per action.
+func _reroll_shortcut() -> void:
+	if _route_screen or not _fusion_buttons.is_empty():
+		return
+	if _reroll.visible and not _reroll.disabled:
+		_reroll.pressed.emit()
+
+func _banish_shortcut() -> void:
+	if _on_decline or _col < 0 or _col >= _banish_buttons.size():
+		return
+	var b: Button = _banish_buttons[_col]
+	if b != null and not b.disabled:
+		b.pressed.emit()
+
+# ----------------------------------------------------------- tactical / peek ---
+
+func _toggle_radar() -> void:
+	_radar.set_enabled(not _radar.enabled)
+	SaveGame.set_pref("show_radar", 1.0 if _radar.enabled else 0.0)
+	SaveGame.save_state()
+
+## Hold to look. Presentation only: neither pause flag is touched.
+func _update_peek() -> void:
+	var want: bool = run != null and InputMap.has_action("peek") \
+		and Input.is_action_pressed("peek") and not run.paused and not run.user_paused \
+		and not run.won and not _overlay.visible and not _end.visible \
+		and not _settings.visible
+	if _peek.visible != want:
+		_peek.visible = want
+
+# --------------------------------------------------------------- micro-tips ---
+
+func _tips_live() -> bool:
+	return tips_enabled and run != null and not run.sandbox_mode
+
+## `urgent` is for a tip about the screen that just opened: it replaces the one
+## showing rather than waiting behind it.
+func queue_tip(id: StringName, urgent: bool = false) -> void:
+	if not _tips_live() or id in _tip_queue or SaveGame.tip_seen(id):
+		return
+	if urgent:
+		_tip_queue.push_front(id)
+		_tip_left = 0.0
+	else:
+		_tip_queue.append(id)
+
+## The tips that are about run state rather than about a screen opening.
+func _poll_tips() -> void:
+	if not run.alive or run.won:
+		return
+	var ls: int = run.local_slot
+	var lo: Loadout = run.loadouts[ls]
+	for i in lo.exploits.size():
+		var ex: Exploit = lo.exploits[i]
+		if ex.vector != null and ex.trigger == null and not ex.head_is_fused():
+			queue_tip(&"bare_weapon")
+		if run.resolved[run._gid(ls, i)].corruption > 0.0:
+			queue_tip(&"corruption_flip")
+	if run.flips[ls] > 0:
+		queue_tip(&"corruption_flip")
+	if not SaveGame.tip_seen(&"fusion_ready"):
+		for entry in RecipeTable.radar_entries(lo, SaveGame.discovered_fusions()):
+			if int(entry["ready_row"]) >= 0:
+				queue_tip(&"fusion_ready")
+				break
+	if not run.boss_objective().is_empty():
+		queue_tip(&"boss_objective")
+
+## A tip is marked seen when it is SHOWN, never when it is queued.
+func _step_tips(d: float) -> void:
+	if not _tips_live():
+		_tip_panel.visible = false
+		return
+	_tip_poll_left -= d
+	if _tip_poll_left <= 0.0:
+		_tip_poll_left = TIP_POLL_SECONDS
+		_poll_tips()
+	var blocked: bool = _end.visible or _pause_panel.visible or _settings.visible \
+		or (_overlay.visible and _recipes.visible)
+	if not blocked:
+		_tip_left = maxf(0.0, _tip_left - d)
+		while _tip_left <= 0.0 and not _tip_queue.is_empty():
+			var id: StringName = _tip_queue.pop_front()
+			if SaveGame.mark_tip_seen(id):
+				_tip_title.text = "TIP :: " + MicroTips.title(id)
+				_tip_body.text = MicroTips.body(id)
+				_tip_left = TIP_SECONDS
+	_tip_panel.visible = not blocked and _tip_left > 0.0
+	_tip_panel.position = TIP_OVERLAY_POS if _overlay.visible else TIP_RECT.position
 
 func _nav_move(action: String) -> void:
 	match action:
@@ -2052,6 +2307,7 @@ func _process(d: float) -> void:
 		if _fusion_alert_left <= 0.0:
 			_fusion_alert_text = ""
 			_refresh()
+	_sync_prompts()
 	if run != null and _vignette != null:
 		_vignette.color.a = clampf(run._vignette, 0.0, 1.0) * 0.30
 	if _overlay.visible:
@@ -2065,6 +2321,8 @@ func _process(d: float) -> void:
 		# The modal-offer guard above stops refreshing while `paused` is set,
 		# which would leave the pause panel drawn over a frozen HUD.
 		_refresh()
+	_update_peek()
+	_step_tips(d)
 
 
 func _on_route() -> void:
@@ -2076,7 +2334,7 @@ func _on_route() -> void:
 	_route_screen = true
 	_decline.visible = false
 	_recipes.visible = false
-	_overlay.get_node("Title").text = "  SELECT DESTINATION / SUBNET %02d  ::  most votes win; tied leaders draw" % (run.subnet + 1)
+	_set_title("route")
 	var row := card_row()
 	var builds := []
 	for s in run._live_slots():
