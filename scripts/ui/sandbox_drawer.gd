@@ -11,7 +11,7 @@ class_name SandboxDrawer extends PanelContainer
 ## next skill press. Nothing here is focusable until the drawer is ENGAGED
 ## (ui.gd: the recipes button; cancel releases). The mouse works either way.
 
-const WIDTH := 300.0
+const WIDTH := 332.0
 const TOP := 128.0
 ## Ends above the radar (720 - 215); anything longer scrolls and follows focus.
 const BODY_HEIGHT := 332.0

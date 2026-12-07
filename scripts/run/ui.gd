@@ -581,7 +581,9 @@ func _refresh() -> void:
 		var mode_tags := _mode_tags()
 		if not mode_tags.is_empty():
 			text += " / " + " / ".join(mode_tags)
-		if run.phase == run.Phase.FIGHTING and not run.director.boss_spawned:
+		if run.sandbox_mode:
+			text += "\nTEST BENCH / sandbox (no progression saved)"
+		elif run.phase == run.Phase.FIGHTING and not run.director.boss_spawned:
 			if run.ops_state == 0:
 				text += "\nOPTIONAL JOB / scanning network..."
 			else:
@@ -2202,6 +2204,7 @@ func _update_peek() -> void:
 		and not _settings.visible
 	if _peek.visible != want:
 		_peek.visible = want
+		_hud.modulate.a = 0.16 if want else 1.0
 
 # --------------------------------------------------------------- micro-tips ---
 

@@ -23,7 +23,7 @@ const GOLD := Color(1.0, 0.84, 0.28)
 const CYAN := Color(0.4, 0.95, 1.0)
 const MUTED := TerminalStyle.DIM
 const DOWN := Color(1.0, 0.42, 0.42)
-const PEEK_ALPHA := 0.42
+const PEEK_ALPHA := 0.78
 
 var _run: Node2D = null
 var _peek := false

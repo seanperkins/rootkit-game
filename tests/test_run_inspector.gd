@@ -371,7 +371,7 @@ func peek_is_input_transparent() -> void:
 	_check("nothing visible takes the mouse in peek", grabs, [])
 	_check("nothing takes focus", focusable, [])
 	var peek_box: StyleBoxFlat = panel.get_theme_stylebox("panel")
-	_check("peek is translucent", peek_box.bg_color.a < 0.6, true)
+	_check("peek is translucent", peek_box.bg_color.a < 0.9, true)
 	panel.set_peek_mode(false)
 	var pause_box: StyleBoxFlat = panel.get_theme_stylebox("panel")
 	_check("pause is opaque", pause_box.bg_color.a, 1.0)
