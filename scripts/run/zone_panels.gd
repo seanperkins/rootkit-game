@@ -15,12 +15,15 @@ var target: Node2D
 var _terrain: Terrain
 var _zones: Array = []
 var _cache: Dictionary = {}
+## The current subnet's SubnetPalette entry, resolved when the terrain changes.
+var _pal := SubnetPalette.for_subnet(1)
 
 func _process(_dt: float) -> void:
 	if target == null or target.terrain == null:
 		return
 	if _terrain != target.terrain:
 		_terrain = target.terrain
+		_pal = SubnetPalette.for_subnet(_terrain.subnet_number)
 		_zones.clear()
 		_cache.clear()
 		for i in _terrain.rects.size():
@@ -48,7 +51,9 @@ func _draw() -> void:
 		var v := _panel_visual(rect, kind, index)
 		var hue: Color = HUES[kind - 1]
 		var charge := _charge(index, kind)
-		draw_multiline(v.outline, Color(hue, 0.24 + 0.26 * charge), 1.25)
+		# Only the border takes on the subnet; the markings stay pure.
+		draw_multiline(v.outline,
+			Color(SubnetPalette.frame_tint(_pal, hue), 0.24 + 0.26 * charge), 1.25)
 		draw_multiline(v.detail, Color(hue, 0.12 + 0.30 * charge), 1.0)
 		if kind == Terrain.Kind.CORRUPTION:
 			# Six discrete recharge segments; a dormant socket remains visible

@@ -24,17 +24,12 @@ const POST_HEIGHT := 78.0
 ## the faces would take the objects out of the world's visual language.
 const FACE_ALPHA := 0.6
 
-const RAIL_TOP := Color(0.08, 0.20, 0.17, FACE_ALPHA)
-const RAIL_NEAR := Color(0.045, 0.13, 0.11, FACE_ALPHA)
-const RAIL_SIDE := Color(0.025, 0.08, 0.07, FACE_ALPHA)
-const RAIL_EDGE := Color(0.30, 0.72, 0.55)
-
 ## The far edges of the box — the ones no face is drawn for. Well under the near
 ## wireframe: at parity the box read as a wire cage with no front and no back,
 ## which is a different object from a solid you can see into.
 const BACK_EDGE_SCALE := 0.35
 
-## The block's own palette, warmer than the walls, because it is the one object
+## The block's own palette, the same in every subnet, because it is the one object
 ## on the floor you are meant to walk INTO rather than around.
 const BLOCK_TOP := Color(0.28, 0.22, 0.06, FACE_ALPHA)
 const BLOCK_NEAR := Color(0.18, 0.14, 0.04, FACE_ALPHA)
@@ -76,14 +71,15 @@ class WallVisual:
 	var lights := PackedVector2Array()
 
 const WALL_HEIGHTS := [22.0, 42.0, 32.0]
-const WALL_HUES := [Color(0.40, 0.95, 0.70), Color(0.40, 0.80, 0.94),
-	Color(0.65, 0.76, 0.94)]
 var _wall_cache: Dictionary = {}
 var _terrain: Terrain
+## The current subnet's SubnetPalette entry, resolved when the terrain changes.
+var _pal := SubnetPalette.for_subnet(1)
 
 func _process(d: float) -> void:
 	if target != null and _terrain != target.terrain:
 		_terrain = target.terrain
+		_pal = SubnetPalette.for_subnet(_terrain.subnet_number if _terrain != null else 1)
 		_wall_cache.clear()
 		_falling.clear()
 	# The frame delta, clamped. The hitstop freezes the world for whole ticks now
@@ -161,10 +157,11 @@ func _wall_visual(r: Rect2) -> WallVisual:
 	var key := absi(hash(r))
 	var kind := key % WALL_HEIGHTS.size()
 	v.height = WALL_HEIGHTS[kind]
-	v.hue = WALL_HUES[kind]
-	v.top_color = v.hue * 0.72
-	v.near_color = v.hue * 0.38
-	v.side_color = v.hue * 0.22
+	v.hue = _pal.wall_hues[kind]
+	var body: Color = _pal.wall_body[kind]
+	v.top_color = body * 0.72
+	v.near_color = body * 0.38
+	v.side_color = body * 0.22
 	v.phase = float(key % 29) * 0.73
 	var up := Vector2(0, -v.height)
 	var a: Vector2 = target.to_iso(r.position)
@@ -241,6 +238,10 @@ func _draw() -> void:
 	var view: Rect2 = target._visible_world_rect()
 	var terrain: Terrain = target.terrain
 	var time := Time.get_ticks_msec() * 0.001
+	var rail_top := Color(_pal.prop_top, FACE_ALPHA)
+	var rail_near := Color(_pal.prop_near, FACE_ALPHA)
+	var rail_side := Color(_pal.prop_side, FACE_ALPHA)
+	var rail_edge: Color = _pal.prop_edge
 
 	for ri in terrain.rects.size():
 		var entry = terrain.rects[ri]
@@ -273,16 +274,17 @@ func _draw() -> void:
 		var rail := (Vector2(along.y, along.x) * 22.0
 			+ along * cr.size).max(Vector2(22, 22))
 		draw_box(Rect2(cr.position, rail), WALL_HEIGHT,
-			RAIL_TOP, RAIL_NEAR, RAIL_SIDE, RAIL_EDGE)
+			rail_top, rail_near, rail_side, rail_edge)
 		draw_box(Rect2(cr.end - rail, rail), WALL_HEIGHT,
-			RAIL_TOP, RAIL_NEAR, RAIL_SIDE, RAIL_EDGE)
+			rail_top, rail_near, rail_side, rail_edge)
 
 		# The gate: two standing posts and a lintel across them. A ring lay flat
 		# on the ground in a world drawn as solid objects, which is why it read
 		# as a marking rather than as a doorway.
 		var gside := Vector2(-g.dir.y, g.dir.x)
-		var gcol := Color(0.30, 0.50, 0.44)
-		var gtop := Color(0.07, 0.17, 0.15, FACE_ALPHA)
+		var gcol: Color = _pal.gate_edge
+		var gtop := Color(_pal.gate_top, FACE_ALPHA)
+		# Open is a signal, not scenery: the same green in every subnet.
 		if g.open:
 			var gp := 0.7 + 0.3 * sin(Time.get_ticks_msec() * 0.004)
 			gcol = Color(0.45 * gp, 1.7 * gp, 1.1 * gp)
