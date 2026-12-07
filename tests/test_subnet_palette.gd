@@ -16,7 +16,7 @@ const CASES := ["three_subnets_look_different", "out_of_range_subnets_clamp",
 const KEYS := ["ground", "line", "edge", "glow", "face_near", "face_side", "rib",
 	"circuit_hue", "wall_body", "wall_hues", "prop_top", "prop_near", "prop_side",
 	"prop_edge", "gate_top", "gate_edge", "chunk_top", "chunk_near", "chunk_side",
-	"chunk_edge", "frame_mix"]
+	"chunk_edge", "frame_mix", "env_bg", "walkway"]
 
 const ZONE_PANELS := preload("res://scripts/run/zone_panels.gd")
 
@@ -75,8 +75,9 @@ func three_subnets_look_different() -> void:
 		# Dark masses sit close together in RGB by nature, so their bar is lower.
 		for key in ["edge", "rib", "circuit_hue", "prop_edge"]:
 			_require("subnets %s differ on %s" % [pair, key], _distance(a[key], b[key]) > 0.2)
-		for key in ["ground", "face_near", "prop_near"]:
+		for key in ["ground", "face_near", "prop_near", "walkway"]:
 			_require("subnets %s differ on %s" % [pair, key], _distance(a[key], b[key]) > 0.025)
+		_require("subnets %s differ on env_bg" % [pair], _distance(a.env_bg, b.env_bg) > 0.015)
 	finished["three_subnets_look_different"] = true
 
 func out_of_range_subnets_clamp() -> void:
@@ -105,6 +106,8 @@ func subnet_one_is_the_classic_look() -> void:
 		"gate_top": Color(0.07, 0.17, 0.15), "gate_edge": Color(0.30, 0.50, 0.44),
 		"chunk_top": Color(0.20, 0.09, 0.10), "chunk_near": Color(0.13, 0.05, 0.06),
 		"chunk_side": Color(0.08, 0.03, 0.04), "chunk_edge": Color(1.1, 0.30, 0.28),
+		# run.gd's environment background and walkway floor literals.
+		"env_bg": Color(0.016, 0.031, 0.027), "walkway": Color(0.035, 0.085, 0.075),
 	}
 	var pal := SubnetPalette.for_subnet(1)
 	for key in classic:
@@ -122,6 +125,12 @@ func floor_faces_and_edges_keep_their_order() -> void:
 		var pal := SubnetPalette.for_subnet(n)
 		var tag := "subnet %d: " % n
 		_require(tag + "the floor is dark", pal.ground.get_luminance() < 0.05)
+		for key in ["env_bg", "walkway"]:
+			var c: Color = pal[key]
+			_require(tag + key + " is not HDR", maxf(c.r, maxf(c.g, c.b)) <= 1.0)
+		_require(tag + "the backdrop void is dark", pal.env_bg.get_luminance() < 0.05)
+		_require(tag + "the walkway is lighter than the void",
+			pal.walkway.get_luminance() > pal.env_bg.get_luminance())
 		_require(tag + "the edge is bright",
 			pal.edge.get_luminance() > 4.0 * pal.face_near.get_luminance())
 		_require(tag + "the ribs are bright",
@@ -156,8 +165,9 @@ func entities_stand_out_from_every_floor() -> void:
 	for n in [1, 2, 3]:
 		var pal := SubnetPalette.for_subnet(n)
 		for id in colours:
-			_require("subnet %d: %s reads against the floor" % [n, id],
-				_contrast(colours[id], pal.ground) >= 4.5)
+			for floor_key in ["ground", "env_bg", "walkway"]:
+				_require("subnet %d: %s reads against %s" % [n, id, floor_key],
+					_contrast(colours[id], pal[floor_key]) >= 4.5)
 			# The shader runs the traces at about half strength between pulses.
 			_require("subnet %d: %s reads over the circuitry" % [n, id],
 				_contrast(colours[id], pal.circuit_hue * 0.5) >= 2.5)
@@ -208,7 +218,9 @@ func renderers_wear_the_current_subnet() -> void:
 	for layer in [backdrop, props, panels]:
 		layer.draw.connect(func(): draws[layer.name] = int(draws.get(layer.name, 0)) + 1)
 	var before: int = 0
-	for n in [2, 3]:
+	_check("a new run opens on subnet 1's backdrop",
+		r._world_env.background_color, SubnetPalette.for_subnet(1).env_bg)
+	for n in [2, 3, 1]:
 		r.terrain = r._make_subnet_terrain(n, -1)
 		r.player_pos[r.view_slot] = r.terrain.arena().get_center()
 		before = r._state_hash()
@@ -220,6 +232,8 @@ func renderers_wear_the_current_subnet() -> void:
 		var pal := SubnetPalette.for_subnet(n)
 		_check("subnet %d: props hold its palette" % n, is_same(props._pal, pal), true)
 		_check("subnet %d: zone panels hold its palette" % n, is_same(panels._pal, pal), true)
+		_check("subnet %d: the backdrop void takes its colour" % n,
+			r._world_env.background_color, pal.env_bg)
 		var walls := 0
 		for entry in r.terrain.rects:
 			if entry[1] != Terrain.Kind.WALL:

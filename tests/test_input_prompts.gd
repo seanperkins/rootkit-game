@@ -189,6 +189,12 @@ func _has_button(action: String, button: JoyButton) -> bool:
 			return true
 	return false
 
+func _has_trigger(action: String, axis: JoyAxis) -> bool:
+	for e in InputMap.action_get_events(action):
+		if e is InputEventJoypadMotion and e.axis == axis and e.axis_value > 0.0:
+			return true
+	return false
+
 func _has_key(action: String, code: Key) -> bool:
 	for e in InputMap.action_get_events(action):
 		if e is InputEventKey and e.physical_keycode == code:
@@ -216,6 +222,20 @@ func labels_match_the_input_map() -> void:
 		and _has_button("pause", JOY_BUTTON_START), true)
 	_check("move WASD is bound", _has_key("move_up", KEY_W) and _has_key("move_left", KEY_A)
 		and _has_key("move_down", KEY_S) and _has_key("move_right", KEY_D), true)
+	for action in ["reroll", "banish", "peek", "radar"]:
+		_check("%s is an InputMap action" % action, InputMap.has_action(action), true)
+	_check("reroll F / LT is bound", InputPrompts.label(&"reroll", k) == "F"
+		and InputPrompts.label(&"reroll", x) == "LT" and _has_key("reroll", KEY_F)
+		and _has_trigger("reroll", JOY_AXIS_TRIGGER_LEFT), true)
+	_check("banish X / RT is bound", InputPrompts.label(&"banish", k) == "X"
+		and InputPrompts.label(&"banish", x) == "RT" and _has_key("banish", KEY_X)
+		and _has_trigger("banish", JOY_AXIS_TRIGGER_RIGHT), true)
+	_check("peek TAB / VIEW is bound", InputPrompts.label(&"peek", k) == "TAB"
+		and InputPrompts.label(&"peek", x) == "VIEW" and _has_key("peek", KEY_TAB)
+		and _has_button("peek", JOY_BUTTON_BACK), true)
+	_check("radar M / R3 is bound", InputPrompts.label(&"radar", k) == "M"
+		and InputPrompts.label(&"radar", x) == "R3" and _has_key("radar", KEY_M)
+		and _has_button("radar", JOY_BUTTON_RIGHT_STICK), true)
 	finished["labels_match_the_input_map"] = true
 
 # ------------------------------------------------------------- tips / prefs --
