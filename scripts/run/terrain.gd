@@ -102,6 +102,11 @@ var _spawners: Array = []
 ## `is_solid` asks on every enemy step and every projectile step and the answer
 ## only changes when a gate does.
 var _blocks: Array[Rect2] = []
+var _has_blocks := false
+var _bx0 := 0.0
+var _by0 := 0.0
+var _bx1 := 0.0
+var _by1 := 0.0
 
 ## Distance in cells from the gate over open ground, -1 where unreachable.
 ## Built once on the boss kill; drives both the collapse order and the route.
@@ -216,9 +221,21 @@ func enter_next() -> void:
 
 func _rebuild_blocks() -> void:
 	_blocks.clear()
+	_has_blocks = false
 	for g in gates:
 		if not g.open and g.block.has_area():
 			_blocks.append(g.block)
+			if not _has_blocks:
+				_bx0 = g.block.position.x
+				_by0 = g.block.position.y
+				_bx1 = g.block.end.x
+				_by1 = g.block.end.y
+				_has_blocks = true
+			else:
+				if g.block.position.x < _bx0: _bx0 = g.block.position.x
+				if g.block.position.y < _by0: _by0 = g.block.position.y
+				if g.block.end.x > _bx1: _bx1 = g.block.end.x
+				if g.block.end.y > _by1: _by1 = g.block.end.y
 
 # ------------------------------------------------------------------ lookup ---
 
@@ -263,7 +280,7 @@ func _cells_of(r: Rect2) -> Rect2i:
 ## every enemy step and every projectile step, and _blocks holds at most two
 ## rects, so the call would cost more than the loop it saves.
 func is_solid(p: Vector2) -> bool:
-	if not _blocks.is_empty():
+	if _has_blocks and p.x >= _bx0 and p.x <= _bx1 and p.y >= _by0 and p.y <= _by1:
 		for i in _blocks.size():
 			if _blocks[i].has_point(p):
 				return true
@@ -395,19 +412,19 @@ func generate(seed_value: int, player_start: Vector2) -> void:
 		_cut_corridor(gates[i])
 		_carve_to(gates[i].pos, arenas[i].get_center(), arena_cells(i))
 	_derive_spawners(entry)
-	_fill_unreachable(player_start)
+	var reachable := _fill_unreachable(player_start)
 	for i in arenas.size():
 		_place_zones(hash(str(seed_value, ":z:", i)), i, entry[i])
 	if subnet_number > 0:
 		_apply_route_layout()
 	spire_points.clear()
 	if subnet_number == 1:
-		_place_spires()
+		_place_spires(reachable)
 	_rebuild_blocks()
 
 ## Four seed-invariant objectives, with safe spokes to the entry region.
 ## Rebuild visible panels from the final cells so carved zones cannot linger.
-func _place_spires() -> void:
+func _place_spires(pre_reached: PackedByteArray = PackedByteArray()) -> void:
 	var centre: Vector2 = arenas[0].get_center()
 	var radius: float = minf(arenas[0].size.x, arenas[0].size.y) * 0.325
 	for k in 4:
@@ -423,11 +440,24 @@ func _place_spires() -> void:
 					zone[i] = 0
 	# Merge equal cell spans vertically, preserving exact zone semantics.
 	_rebuild_rects_from_cells(arena_cells(0), true)
-	var bounds := arena_cells(0)
-	var reached := _reach(cell_index(spawner_pos(0, 0)), bounds)
-	for point in spire_points:
-		if reached[cell_index(point)] == 0 or not spawn_is_safe(point, 12.0, 0):
-			generation_error = "Sentinel capture point is not safe and connected"
+	# `_place_spires` only CARVES open spokes from `centre` (never adds solid).
+	# If both spawner and centre were already mutually reachable in the
+	# `_fill_unreachable` flood above, every spoke endpoint is guaranteed
+	# connected without running a second 57k-cell flood.
+	var sp_ci := cell_index(spawner_pos(0, 0))
+	var c_ci := cell_index(centre)
+	var pre_ok := pre_reached.size() == w * h and sp_ci >= 0 and c_ci >= 0 \
+		and pre_reached[sp_ci] != 0 and pre_reached[c_ci] != 0
+	if pre_ok:
+		for point in spire_points:
+			if not spawn_is_safe(point, 12.0, 0):
+				generation_error = "Sentinel capture point is not safe and connected"
+	else:
+		var bounds := arena_cells(0)
+		var reached := _reach(sp_ci, bounds)
+		for point in spire_points:
+			if reached[cell_index(point)] == 0 or not spawn_is_safe(point, 12.0, 0):
+				generation_error = "Sentinel capture point is not safe and connected"
 
 ## Rebuild merged rectangles from the authoritative cell grids (`solid`, and
 ## optionally `zone` + `zone_rect`) over `bounds`.
@@ -435,32 +465,69 @@ func _rebuild_rects_from_cells(bounds: Rect2i, include_zones: bool) -> void:
 	rects.clear()
 	if include_zones:
 		zone_rect.fill(-1)
+	var sol := solid
+	var zn := zone
+	var tw := w
+	var x0 := bounds.position.x
+	var x1 := bounds.end.x
+	var y0 := bounds.position.y
+	var y1 := bounds.end.y
+	# Single pass over bounds collecting runs per kind (0=WALL, 1..3=zone kinds),
+	# then appending in exact kind order 0..3 so rects layout is identical.
+	var by_kind: Array = [[], [], [], []]
+	var spans_k: Array = [{}, {}, {}, {}]
+	for y in range(y0, y1):
+		var row := y * tw
+		var next_k: Array = [{}, {}, {}, {}]
+		var x := x0
+		while x < x1:
+			var ci := row + x
+			var kind := -1
+			if sol[ci] != 0:
+				kind = 0
+			elif include_zones:
+				var zv := zn[ci]
+				if zv >= 2 and zv <= 4:
+					kind = zv - 1
+			if kind < 0:
+				x += 1
+				continue
+			var start := x
+			x += 1
+			if kind == 0:
+				while x < x1 and sol[row + x] != 0:
+					x += 1
+			else:
+				var want := kind + 1
+				while x < x1 and sol[row + x] == 0 and zn[row + x] == want:
+					x += 1
+			var key := (start << 16) | x
+			var prev_s: Dictionary = spans_k[kind]
+			var ri: int = prev_s.get(key, -1)
+			var list_k: Array = by_kind[kind]
+			if ri >= 0:
+				list_k[ri][0].size.y += CELL
+			else:
+				ri = list_k.size()
+				list_k.append([Rect2(origin + Vector2(start, y) * CELL, Vector2(x - start, 1) * CELL), kind])
+			next_k[kind][key] = ri
+		spans_k = next_k
 	var kind_limit := 4 if include_zones else 1
 	for kind in kind_limit:
-		var spans := {}
-		for y in range(bounds.position.y, bounds.end.y):
-			var next_spans := {}
-			var x := bounds.position.x
-			while x < bounds.end.x:
-				var active := solid[y * w + x] != 0 if kind == Kind.WALL else zone[y * w + x] == kind + 1
-				if not active:
-					x += 1
-					continue
-				var start := x
-				while x < bounds.end.x:
-					active = solid[y * w + x] != 0 if kind == Kind.WALL else zone[y * w + x] == kind + 1
-					if not active: break
-					x += 1
-				var key := Vector2i(start, x)
-				var ri: int = spans.get(key, -1)
-				if ri >= 0: rects[ri][0].size.y += CELL
-				else:
-					ri = rects.size()
-					rects.append([Rect2(origin + Vector2(start, y) * CELL, Vector2(x - start, 1) * CELL), kind])
-				if kind != Kind.WALL:
-					for xx in range(start, x): zone_rect[y * w + xx] = ri
-				next_spans[key] = ri
-			spans = next_spans
+		var list_k: Array = by_kind[kind]
+		for entry in list_k:
+			var ri := rects.size()
+			rects.append(entry)
+			if kind != Kind.WALL:
+				var r: Rect2 = entry[0]
+				var rx0 := int(round((r.position.x - origin.x) * INV_CELL))
+				var ry0 := int(round((r.position.y - origin.y) * INV_CELL))
+				var rx1 := int(round((r.end.x - origin.x) * INV_CELL))
+				var ry1 := int(round((r.end.y - origin.y) * INV_CELL))
+				for yy in range(ry0, ry1):
+					var rrow := yy * tw
+					for xx in range(rx0, rx1):
+						zone_rect[rrow + xx] = ri
 
 func _clear_cells(c: Rect2i) -> void:
 	for y in range(c.position.y, c.end.y):
@@ -647,57 +714,90 @@ func _cut_corridor(g: Gate) -> void:
 ## pocket; filling terminates in one pass and leaves exactly one open region by
 ## construction. The cost is that a bad seed could eat an arena, which is why
 ## reachable_fraction has a floor asserted in test.
-func _fill_unreachable(player_start: Vector2) -> void:
+func _fill_unreachable(player_start: Vector2) -> PackedByteArray:
 	var start := cell_index(player_start)
 	if start < 0 or solid[start] != 0:
-		return
+		return PackedByteArray()
 	var seen := _reach(start)
 	for i in solid.size():
 		if solid[i] == 0 and seen[i] == 0:
 			solid[i] = 1
+	return seen
 
 ## `bounds` in CELLS, or an empty rect for the whole grid. The bounded form is
 ## what keeps the gate's connectivity check to one arena: the map is one region
 ## by design, so an unbounded fill from a gate would walk all three of them.
 func _reach(start: int, bounds := Rect2i()) -> PackedByteArray:
 	var seen := PackedByteArray()
-	seen.resize(w * h)
-	if start < 0 or start >= w * h or solid[start] != 0:
+	var tw := w
+	var th := h
+	seen.resize(tw * th)
+	var sol := solid
+	if start < 0 or start >= tw * th or sol[start] != 0:
 		return seen
 	var min_x := bounds.position.x if bounds.size.x > 0 else 0
-	var max_x := bounds.end.x if bounds.size.x > 0 else w
+	var max_x := bounds.end.x if bounds.size.x > 0 else tw
 	var min_y := bounds.position.y if bounds.size.x > 0 else 0
-	var max_y := bounds.end.y if bounds.size.x > 0 else h
-	var sx := start % w
-	var sy := start / w
+	var max_y := bounds.end.y if bounds.size.x > 0 else th
+	var sx := start % tw
+	var sy := start / tw
 	if sx < min_x or sx >= max_x or sy < min_y or sy >= max_y:
 		return seen
-	var stack := PackedInt32Array()
-	stack.resize(w * h)
-	stack[0] = start
-	seen[start] = 1
-	var top := 1
+	# Scanline flood-fill: pushes whole horizontal runs instead of individual
+	# cells, cutting stack operations ~100x with zero divisions/modulos.
+	var stack_x0 := PackedInt32Array()
+	var stack_x1 := PackedInt32Array()
+	var stack_y := PackedInt32Array()
+	var cap := maxi(th * 8, 256)
+	stack_x0.resize(cap)
+	stack_x1.resize(cap)
+	stack_y.resize(cap)
+	var top := 0
+	# Expand initial horizontal run containing (sx, sy)
+	var row0 := sy * tw
+	var lx := sx
+	while lx > min_x and sol[row0 + lx - 1] == 0:
+		lx -= 1
+	var rx := sx
+	while rx + 1 < max_x and sol[row0 + rx + 1] == 0:
+		rx += 1
+	for x in range(lx, rx + 1):
+		seen[row0 + x] = 1
+	stack_x0[0] = lx; stack_x1[0] = rx; stack_y[0] = sy; top = 1
 	while top > 0:
 		top -= 1
-		var i := stack[top]
-		var x := i % w
-		var y := i / w
-		if x > min_x:
-			var nb := i - 1
-			if seen[nb] == 0 and solid[nb] == 0:
-				seen[nb] = 1; stack[top] = nb; top += 1
-		if x + 1 < max_x:
-			var nb := i + 1
-			if seen[nb] == 0 and solid[nb] == 0:
-				seen[nb] = 1; stack[top] = nb; top += 1
-		if y > min_y:
-			var nb := i - w
-			if seen[nb] == 0 and solid[nb] == 0:
-				seen[nb] = 1; stack[top] = nb; top += 1
-		if y + 1 < max_y:
-			var nb := i + w
-			if seen[nb] == 0 and solid[nb] == 0:
-				seen[nb] = 1; stack[top] = nb; top += 1
+		var px0 := stack_x0[top]
+		var px1 := stack_x1[top]
+		var py := stack_y[top]
+		# Scan row above and row below
+		for dir in 2:
+			var ny := py - 1 if dir == 0 else py + 1
+			if ny < min_y or ny >= max_y:
+				continue
+			var nrow := ny * tw
+			var x := px0
+			while x <= px1:
+				if sol[nrow + x] != 0 or seen[nrow + x] != 0:
+					x += 1
+					continue
+				var sx0 := x
+				while sx0 > min_x and sol[nrow + sx0 - 1] == 0 and seen[nrow + sx0 - 1] == 0:
+					sx0 -= 1
+				var sx1 := x
+				while sx1 + 1 < max_x and sol[nrow + sx1 + 1] == 0 and seen[nrow + sx1 + 1] == 0:
+					sx1 += 1
+				for xx in range(sx0, sx1 + 1):
+					seen[nrow + xx] = 1
+				if top >= cap:
+					cap *= 2
+					stack_x0.resize(cap)
+					stack_x1.resize(cap)
+					stack_y.resize(cap)
+				stack_x0[top] = sx0
+				stack_x1[top] = sx1
+				stack_y[top] = ny
+				top += 1
+				x = sx1 + 1
 	return seen
 
 ## As a fraction of the ARENAS, not of the grid. The grid spans the corridors
@@ -754,14 +854,39 @@ func _carve_to(from: Vector2, to: Vector2, bounds := Rect2i()) -> void:
 ## controls failing rather than as terrain. Taking each axis on its own merit
 ## costs one extra lookup and is the difference between the two.
 func slide(from: Vector2, delta: Vector2) -> Vector2:
-	var p := from
-	var try_x := Vector2(p.x + delta.x, p.y)
-	if not is_solid(try_x):
-		p = try_x
-	var try_y := Vector2(p.x, p.y + delta.y)
-	if not is_solid(try_y):
-		p = try_y
-	return p
+	var px := from.x
+	var py := from.y
+	var nx := px + delta.x
+	var ny := py + delta.y
+	var ox := origin.x
+	var oy := origin.y
+	var cx_x := int(floor((nx - ox) * INV_CELL))
+	var cy_0 := int(floor((py - oy) * INV_CELL))
+	var blocked_x := false
+	if _has_blocks and nx >= _bx0 and nx <= _bx1 and py >= _by0 and py <= _by1:
+		var tx := Vector2(nx, py)
+		for i in _blocks.size():
+			if _blocks[i].has_point(tx):
+				blocked_x = true
+				break
+	if not blocked_x and cx_x >= 0 and cy_0 >= 0 and cx_x < w and cy_0 < h:
+		blocked_x = solid[cy_0 * w + cx_x] != 0
+	if not blocked_x:
+		px = nx
+	var cx_final := cx_x if not blocked_x else int(floor((px - ox) * INV_CELL))
+	var cy_y := int(floor((ny - oy) * INV_CELL))
+	var blocked_y := false
+	if _has_blocks and px >= _bx0 and px <= _bx1 and ny >= _by0 and ny <= _by1:
+		var ty := Vector2(px, ny)
+		for i in _blocks.size():
+			if _blocks[i].has_point(ty):
+				blocked_y = true
+				break
+	if not blocked_y and cx_final >= 0 and cy_y >= 0 and cx_final < w and cy_y < h:
+		blocked_y = solid[cy_y * w + cx_final] != 0
+	if not blocked_y:
+		py = ny
+	return Vector2(px, py)
 
 ## How far ahead an enemy looks for rock, and how hard it turns from it.
 const LOOK_AHEAD := 46.0
@@ -778,7 +903,21 @@ func avoid(at: Vector2, heading: Vector2) -> Vector2:
 	if heading.length_squared() < 0.000001:
 		return Vector2.ZERO
 	var dir := heading.normalized()
-	if not is_solid(at + dir * LOOK_AHEAD):
+	var fx := at.x + dir.x * LOOK_AHEAD
+	var fy := at.y + dir.y * LOOK_AHEAD
+	var front_solid := false
+	if _has_blocks and fx >= _bx0 and fx <= _bx1 and fy >= _by0 and fy <= _by1:
+		var fp := Vector2(fx, fy)
+		for i in _blocks.size():
+			if _blocks[i].has_point(fp):
+				front_solid = true
+				break
+	if not front_solid:
+		var cx := int(floor((fx - origin.x) * INV_CELL))
+		var cy := int(floor((fy - origin.y) * INV_CELL))
+		if cx >= 0 and cy >= 0 and cx < w and cy < h and solid[cy * w + cx] != 0:
+			front_solid = true
+	if not front_solid:
 		return Vector2.ZERO
 	# Probe both perpendiculars and turn toward whichever is clear. Turning a
 	# fixed way makes every enemy hitting the same wall pile into one corner.
@@ -880,8 +1019,10 @@ func set_gate_open_flags(flags: PackedByteArray) -> void:
 	_rebuild_blocks()
 
 func build_distance_field() -> void:
+	var tw := w
+	var th := h
 	dist_from_gate = PackedInt32Array()
-	dist_from_gate.resize(w * h)
+	dist_from_gate.resize(tw * th)
 	dist_from_gate.fill(-1)
 	max_dist = 0
 	_clear_collapse_state()
@@ -889,50 +1030,70 @@ func build_distance_field() -> void:
 	if g == null:
 		return
 	var start := cell_index(g.pos)
-	if start < 0 or solid[start] != 0:
+	var sol := solid
+	if start < 0 or sol[start] != 0:
 		return
-	var c := Rect2i(0, 0, w, h) if room_unlocked else arena_cells(current)
+	var c := Rect2i(0, 0, tw, th) if room_unlocked else arena_cells(current)
 	var queue := PackedInt32Array()
-	queue.resize(w * h)
-	queue[0] = start
-	var head := 0
-	var tail := 1
+	queue.resize(tw * th)
 	var min_x := c.position.x
 	var max_x := c.end.x - 1
 	var min_y := c.position.y
 	var max_y := c.end.y - 1
+	var sy0 := start / tw
+	var sx0 := start - sy0 * tw
+	# Pack (y << 16) | x in the BFS queue to avoid div/mod per cell.
+	queue[0] = (sy0 << 16) | sx0
+	var head := 0
+	var tail := 1
 	dist_from_gate[start] = 0
+	var md := 0
 	while head < tail:
-		var i := queue[head]
+		var packed := queue[head]
 		head += 1
+		var x := packed & 0xFFFF
+		var y := packed >> 16
+		var i := y * tw + x
 		var d := dist_from_gate[i] + 1
-		var x := i % w
-		var y := i / w
 		if x > min_x:
 			var nb := i - 1
-			if solid[nb] == 0 and dist_from_gate[nb] < 0:
+			if sol[nb] == 0 and dist_from_gate[nb] < 0:
 				dist_from_gate[nb] = d
-				if d > max_dist: max_dist = d
-				queue[tail] = nb; tail += 1
+				if d > md: md = d
+				queue[tail] = (y << 16) | (x - 1); tail += 1
 		if x < max_x:
 			var nb := i + 1
-			if solid[nb] == 0 and dist_from_gate[nb] < 0:
+			if sol[nb] == 0 and dist_from_gate[nb] < 0:
 				dist_from_gate[nb] = d
-				if d > max_dist: max_dist = d
-				queue[tail] = nb; tail += 1
+				if d > md: md = d
+				queue[tail] = (y << 16) | (x + 1); tail += 1
 		if y > min_y:
-			var nb := i - w
-			if solid[nb] == 0 and dist_from_gate[nb] < 0:
+			var nb := i - tw
+			if sol[nb] == 0 and dist_from_gate[nb] < 0:
 				dist_from_gate[nb] = d
-				if d > max_dist: max_dist = d
-				queue[tail] = nb; tail += 1
+				if d > md: md = d
+				queue[tail] = ((y - 1) << 16) | x; tail += 1
 		if y < max_y:
-			var nb := i + w
-			if solid[nb] == 0 and dist_from_gate[nb] < 0:
+			var nb := i + tw
+			if sol[nb] == 0 and dist_from_gate[nb] < 0:
 				dist_from_gate[nb] = d
-				if d > max_dist: max_dist = d
-				queue[tail] = nb; tail += 1
-	_build_collapse_order()
+				if d > md: md = d
+				queue[tail] = ((y + 1) << 16) | x; tail += 1
+	max_dist = md
+	# BFS popped cells in exact non-decreasing distance order, so reversing
+	# `queue[0..tail-1]` produces farthest-first `_collapse_order` directly
+	# without two full-map counting-sort scans.
+	_collapse_order = PackedInt32Array()
+	_collapse_order.resize(tail)
+	_collapse_dist = PackedInt32Array()
+	_collapse_dist.resize(tail)
+	var dfg := dist_from_gate
+	for k in tail:
+		var p := queue[tail - 1 - k]
+		var ci := (p >> 16) * tw + (p & 0xFFFF)
+		_collapse_order[k] = ci
+		_collapse_dist[k] = dfg[ci]
+	_append_corridor_collapse()
 
 ## Arena cells by distance, farthest first. A counting sort on distance: O(n),
 ## where a comparison sort of thirty thousand cells would not be.

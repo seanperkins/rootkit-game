@@ -35,6 +35,7 @@ const CASES := [
 	"inv10_magnet_clears_on_holder_death_and_park",
 	"inv11_relay_pulse_skips_dead_and_shielded_boss",
 	"inv12_multi_phase_snapshot_roundtrip_all_subnets",
+	"inv13_fast_grid_matches_reference",
 ]
 
 func _initialize() -> void:
@@ -52,6 +53,7 @@ func _initialize() -> void:
 	await inv10_magnet_clears_on_holder_death_and_park()
 	await inv11_relay_pulse_skips_dead_and_shielded_boss()
 	await inv12_multi_phase_snapshot_roundtrip_all_subnets()
+	inv13_fast_grid_matches_reference()
 	print("")
 	for c in CASES:
 		if not finished.has(c):
@@ -430,3 +432,45 @@ func inv12_multi_phase_snapshot_roundtrip_all_subnets() -> void:
 	r.free()
 	await process_frame
 	finished["inv12_multi_phase_snapshot_roundtrip_all_subnets"] = true
+
+## INV-13: Enemies-only fast Grid paths (rebuild_enemies, query_first_enemy,
+## separation_push, has_enemy_in_radius) match the general multi-population Grid
+## bit-for-bit.
+func inv13_fast_grid_matches_reference() -> void:
+	var g_ref := Grid.new(Vector2.ZERO, Vector2(1024, 1024), 32.0, 256)
+	var g_fast := Grid.new(Vector2.ZERO, Vector2(1024, 1024), 32.0, 256)
+	var pos := PackedVector2Array()
+	var skip := PackedByteArray()
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 9001
+	for i in 80:
+		pos.append(Vector2(rng.randf_range(40.0, 980.0), rng.randf_range(40.0, 980.0)))
+		skip.append(1 if i % 7 == 0 else 0)
+	var dummy := PackedVector2Array([Vector2(200, 200), Vector2(400, 400)])
+	g_ref.rebuild([pos, dummy, dummy, dummy], PackedInt32Array([pos.size(), 2, 2, 2]), [skip, null, null, null])
+	g_fast.rebuild_enemies(pos, pos.size(), skip)
+	var buf_ref := PackedInt32Array(); buf_ref.resize(256)
+	var buf_fast := PackedInt32Array(); buf_fast.resize(256)
+	var all_match := true
+	for i in pos.size():
+		var p := pos[i]
+		var nr := g_ref.query_radius_into(p, 90.0, buf_ref, Grid.M_ENEMY)
+		var nf := g_fast.query_radius_into(p, 90.0, buf_fast, Grid.M_ENEMY)
+		if nr != nf:
+			all_match = false
+			break
+		for k in nr:
+			if Grid.index_of(buf_ref[k]) != Grid.index_of(buf_fast[k]):
+				all_match = false
+				break
+		if g_ref.query_first_enemy(p, 40.0, i) != g_fast.query_first_enemy(p, 40.0, i):
+			all_match = false
+			break
+		if g_ref.has_enemy_in_radius(p, 40.0) != g_fast.has_enemy_in_radius(p, 40.0):
+			all_match = false
+			break
+		if g_ref.separation_push(p, 24.0, i) != g_fast.separation_push(p, 24.0, i):
+			all_match = false
+			break
+	_check("enemies-only fast grid matches general grid bit-for-bit", all_match, true)
+	finished["inv13_fast_grid_matches_reference"] = true

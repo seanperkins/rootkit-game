@@ -649,6 +649,27 @@ const DEPTH_BANDS := 192
 
 var thresholds: PackedFloat32Array
 var enemy_types: Array
+## Pre-cached flat arrays from `enemy_types` so hot per-enemy loops avoid
+## Variant / Object property lookups.
+var _enemy_speed: PackedFloat32Array
+var _enemy_behaviour: PackedInt32Array
+var _enemy_color: PackedColorArray
+var _enemy_shaded_color: PackedColorArray
+var _enemy_glyph: PackedFloat32Array
+var _enemy_contact_dmg: PackedFloat32Array
+## Preallocated zero-alloc spatial-hash scratch for `_merge_shard_tier`.
+const MERGE_HASH_SIZE := 4096
+const MERGE_HASH_MASK := MERGE_HASH_SIZE - 1
+var _merge_head: PackedInt32Array
+var _merge_next: PackedInt32Array
+var _merge_cx: PackedInt32Array
+var _merge_cy: PackedInt32Array
+var _merge_touched: PackedInt32Array
+var _merge_elig: PackedInt32Array
+## Presentation dirty-tracking for static shards in `_update_renderers`.
+var _shard_mm_pos: PackedVector2Array
+var _shard_mm_tier: PackedInt32Array
+var _shard_mm_count: int = 0
 ## Every slot's compiled exploits in ONE flat array of MAX_PLAYERS x MAX_EXPLOITS
 ## entries, indexed by global id `gid = slot * GID_STRIDE + exploit_index`.
 ## Entries are null where a slot has no exploit there. Projectile owners, hit
@@ -1676,9 +1697,31 @@ func _ready() -> void:
 	# 34-70, mini-bosses and ICE at 170-700.
 	_hit_weight = PackedByteArray()
 	_hit_weight.resize(enemy_types.size())
+	_enemy_speed = PackedFloat32Array(); _enemy_speed.resize(enemy_types.size())
+	_enemy_behaviour = PackedInt32Array(); _enemy_behaviour.resize(enemy_types.size())
+	_enemy_color = PackedColorArray(); _enemy_color.resize(enemy_types.size())
+	_enemy_shaded_color = PackedColorArray(); _enemy_shaded_color.resize(enemy_types.size())
+	_enemy_glyph = PackedFloat32Array(); _enemy_glyph.resize(enemy_types.size())
+	_enemy_contact_dmg = PackedFloat32Array(); _enemy_contact_dmg.resize(enemy_types.size())
 	for wi in enemy_types.size():
-		var hp0: float = enemy_types[wi].integrity
+		var et = enemy_types[wi]
+		var hp0: float = et.integrity
 		_hit_weight[wi] = 0 if hp0 < 20.0 else (1 if hp0 < 80.0 else 2)
+		_enemy_speed[wi] = et.speed
+		_enemy_behaviour[wi] = et.behaviour
+		_enemy_color[wi] = et.color
+		_enemy_shaded_color[wi] = et.color * 1.15
+		_enemy_glyph[wi] = float(et.glyph)
+		_enemy_contact_dmg[wi] = et.contact_damage
+	_merge_head = PackedInt32Array(); _merge_head.resize(MERGE_HASH_SIZE); _merge_head.fill(-1)
+	_merge_next = PackedInt32Array(); _merge_next.resize(MAX_SHARDS)
+	_merge_cx = PackedInt32Array(); _merge_cx.resize(MAX_SHARDS)
+	_merge_cy = PackedInt32Array(); _merge_cy.resize(MAX_SHARDS)
+	_merge_touched = PackedInt32Array(); _merge_touched.resize(MAX_SHARDS)
+	_merge_elig = PackedInt32Array(); _merge_elig.resize(MAX_SHARDS)
+	_shard_mm_pos = PackedVector2Array(); _shard_mm_pos.resize(MAX_SHARDS)
+	_shard_mm_tier = PackedInt32Array(); _shard_mm_tier.resize(MAX_SHARDS)
+	_shard_mm_count = 0
 	_is_miniboss_type = PackedByteArray()
 	_is_miniboss_type.resize(enemy_types.size())
 	_execute_immune_type = PackedByteArray()
@@ -2899,67 +2942,109 @@ func _step2_integrate(dt: float) -> int:
 
 	# Heads and ordinary enemies move first so the trail is current before the
 	# segments sample it this same tick.
-	for i in enemies.count:
-		if _worm_id[i] != 0 and _worm_seg[i] != 0:
+	var en_count := enemies.count
+	var nlive_e := _live_pos.size()
+	var sec_speed := SessionRules.security_speed_mult(security_level)
+	var knock_decay := minf(KNOCK_DECAY * dt, 1.0)
+	var etype_arr := enemies.type_index
+	var eforce_arr := enemies.force
+	var wid_arr := _worm_id
+	var wseg_arr := _worm_seg
+	var arr_arr := _arriving
+	var slow_l_arr := _slow_left
+	var slow_f_arr := _slow_factor
+	var eb_arr := _enemy_behaviour
+	var es_arr := _enemy_speed
+	var imb_arr := _is_miniboss_type
+	var brow := _boss_row
+	var sent_exp := _sentinel_exposed
+	var chase_beh := EnemyTable.Behaviour.CHASE
+	for i in en_count:
+		var wid := wid_arr[i]
+		if wid != 0 and wseg_arr[i] != 0:
 			continue
 		# The arrival timer runs on the SIMULATION clock, not the presentation
 		# one: a boss must not finish materialising behind a card screen.
-		if _arriving[i] > 0.0:
-			var was: float = _arriving[i]
-			_arriving[i] = maxf(0.0, _arriving[i] - dt)
+		if arr_arr[i] > 0.0:
+			var was: float = arr_arr[i]
+			var rem := maxf(0.0, was - dt)
+			_arriving[i] = rem
 			# The crossing, not the value: one flash per arrival rather than one
 			# per frame of the pop.
-			if was > ARRIVAL_POP and _arriving[i] <= ARRIVAL_POP:
-				var ice := _is_boss_type(enemies.type_index[i])
+			if was > ARRIVAL_POP and rem <= ARRIVAL_POP:
+				var ice := _is_boss_type(etype_arr[i])
 				feel.add_trauma(0.8 if ice else 0.5)
 				if ice: _boss_sound(1)
 				else: feel.emit("miniboss_arrive")
 				_fx.append([FxKind.RIPPLE, enemies.pos[i], Vector2.RIGHT, 40.0, FX_LIFE * 5.0, Color(2.4, 2.2, 2.0)])
-			# THE pass that matters. _behave dispatches to _charge / _ranged /
-			# _pulse / _support / _ambush / _flank, so without this gate an
-			# arriving boss chases at full speed (ICE is CHASE), _ranged spawns
-			# hostile shots through _fire_hostile, and _pulse calls
-			# _damage_player directly on a line-of-sight check with no grid
-			# involved at all. Skipping _step4_steer instead — as an earlier
-			# draft of the spec proposed — would have stopped none of that.
 			enemies.vel[i] = Vector2.ZERO
 			continue
-		if not _sentinel_exposed and enemies.type_index[i] == _boss_row:
+		var ti := etype_arr[i]
+		if not sent_exp and ti == brow:
 			enemies.vel[i] = Vector2.ZERO
 			enemies.force[i] = Vector2.ZERO
 			continue
-		var t = enemy_types[enemies.type_index[i]]
-		enemies.vel[i] = _behave(i, t, dt) + enemies.force[i] + _knock[i]
-		_knock[i] = _knock[i].lerp(Vector2.ZERO, minf(KNOCK_DECAY * dt, 1.0))
+		var ep := enemies.pos[i]
+		var desired: Vector2
+		# Fast inline path for the common swarm case (CHASE, non-boss,
+		# non-miniboss): avoids _behave/_approach_dir/Object derefs while
+		# preserving bit-identical math.
+		if eb_arr[ti] == chase_beh and ti != brow and imb_arr[ti] == 0:
+			if nlive_e == 0:
+				_enemy_target[i] = -1
+				_target_slot = 0
+				desired = Vector2.ZERO
+			else:
+				var mk := 0
+				var md := ep.distance_squared_to(_live_pos[0])
+				for k in range(1, nlive_e):
+					var dk := ep.distance_squared_to(_live_pos[k])
+					if dk < md:
+						md = dk
+						mk = k
+				var ts := _live_of[mk]
+				_target_slot = ts
+				_enemy_target[i] = ts
+				var sp := es_arr[ti] * sec_speed
+				if slow_l_arr[i] > 0.0:
+					sp *= slow_f_arr[i]
+				desired = (player_pos[ts] - ep).normalized() * sp
+		else:
+			desired = _behave(i, enemy_types[ti], dt)
+		var kn := _knock[i]
+		var vel := desired + eforce_arr[i] + kn
+		enemies.vel[i] = vel
+		if kn != Vector2.ZERO:
+			_knock[i] = kn.lerp(Vector2.ZERO, knock_decay)
 		# Worms phase through terrain, HEADS INCLUDED. Segments are sampled from
 		# the head's trail rather than integrated, so colliding the head alone
 		# would stretch the body through the wall the head is stuck against.
-		if _worm_id[i] != 0:
-			enemies.pos[i] += enemies.vel[i] * dt
+		if wid != 0:
+			var np := ep + vel * dt
+			enemies.pos[i] = np
+			var c: int = (_worm_cursor[wid] + 1) % WORM_TRAIL_LEN
+			_worm_cursor[wid] = c
+			var trail: PackedVector2Array = _worm_trail[wid]
+			trail[c] = np
+			_worm_trail[wid] = trail
 		else:
 			# Hard rejection, not a hope. Avoidance is steering and can fail on a
 			# concave wall; this is what makes "no enemy ends a tick inside rock"
 			# true for every enemy on every tick regardless of how steering did.
-			enemies.pos[i] = terrain.slide(enemies.pos[i], enemies.vel[i] * dt)
-		if _worm_id[i] != 0:
-			var id := _worm_id[i]
-			var c: int = (_worm_cursor[id] + 1) % WORM_TRAIL_LEN
-			_worm_cursor[id] = c
-			var trail: PackedVector2Array = _worm_trail[id]
-			trail[c] = enemies.pos[i]
-			_worm_trail[id] = trail
-	for i in enemies.count:
-		var wid := _worm_id[i]
-		if wid == 0 or _worm_seg[i] == 0:
-			continue
-		if not _worm_trail.has(wid):
-			continue
-		if _arriving[i] > 0.0:
-			_arriving[i] = maxf(0.0, _arriving[i] - dt)
-			continue
-		var prev := enemies.pos[i]
-		enemies.pos[i] = _worm_sample(wid, _worm_seg[i] * WORM_SEG_STEPS)
-		enemies.vel[i] = (enemies.pos[i] - prev) / maxf(dt, 0.0001)
+			enemies.pos[i] = terrain.slide(ep, vel * dt)
+	if not _worm_trail.is_empty():
+		for i in en_count:
+			var wid := wid_arr[i]
+			if wid == 0 or wseg_arr[i] == 0:
+				continue
+			if not _worm_trail.has(wid):
+				continue
+			if arr_arr[i] > 0.0:
+				_arriving[i] = maxf(0.0, arr_arr[i] - dt)
+				continue
+			var prev := enemies.pos[i]
+			enemies.pos[i] = _worm_sample(wid, wseg_arr[i] * WORM_SEG_STEPS)
+			enemies.vel[i] = (enemies.pos[i] - prev) / maxf(dt, 0.0001)
 	for i in projectiles.count:
 		# Orbiters have a PARAMETRIC position rather than a velocity, so they
 		# ride the player instead of flying away from where they were fired.
@@ -3144,55 +3229,87 @@ func _merge_shard_tier(from_tier: int, to_tier: int, new_xp: float,
 		return
 	var inv_cell := 1.0 / radius
 	var dist_sq := radius * radius
-	var buckets := {}
-	var eligible := PackedInt32Array()
+	var sstate := shards.state
+	var stype := shards.type_index
+	var spos := shards.pos
+	var elig_n := 0
 	for i in n:
-		if shards.state[i] != Population.ALIVE or shards.type_index[i] != from_tier:
+		if sstate[i] != Population.ALIVE or stype[i] != from_tier:
 			continue
-		eligible.append(i)
-		var p := shards.pos[i]
-		var cx := int(floor(p.x * inv_cell))
-		var cy := int(floor(p.y * inv_cell))
-		var key := Vector2i(cx, cy)
-		if not buckets.has(key):
-			buckets[key] = [i]
-		else:
-			(buckets[key] as Array).append(i)
-	if eligible.size() < SHARD_MERGE_GROUP:
+		_merge_elig[elig_n] = i
+		var p := spos[i]
+		_merge_cx[i] = int(floor(p.x * inv_cell))
+		_merge_cy[i] = int(floor(p.y * inv_cell))
+		elig_n += 1
+	if elig_n < SHARD_MERGE_GROUP:
 		return
+	# Insert in reverse so head->next walks in exact ascending index order,
+	# matching the original Array bucket order with zero heap allocations.
+	var touched_n := 0
+	for ei in range(elig_n - 1, -1, -1):
+		var i := _merge_elig[ei]
+		var b := (_merge_cx[i] * 73856093 ^ _merge_cy[i] * 19349663) & MERGE_HASH_MASK
+		var prev := _merge_head[b]
+		if prev == -1:
+			_merge_touched[touched_n] = b
+			touched_n += 1
+		_merge_next[i] = prev
+		_merge_head[b] = i
 	var merged_any := false
-	var matches := PackedInt32Array()
-	for i in eligible:
+	var need := SHARD_MERGE_GROUP - 1
+	var m0 := -1; var m1 := -1; var m2 := -1; var m3 := -1
+	for ei in elig_n:
+		var i := _merge_elig[ei]
 		if shards.state[i] != Population.ALIVE or shards.type_index[i] != from_tier:
 			continue
-		var anchor := shards.pos[i]
-		var cx := int(floor(anchor.x * inv_cell))
-		var cy := int(floor(anchor.y * inv_cell))
-		matches.clear()
-		for dy in range(-1, 2):
-			for dx in range(-1, 2):
-				var key := Vector2i(cx + dx, cy + dy)
-				if not buckets.has(key):
+		var anchor := spos[i]
+		var cx := _merge_cx[i]
+		var cy := _merge_cy[i]
+		var found := 0
+		# Check own cell (0, 0) first: in dense clusters all 4 matches usually
+		# sit in the same bucket, skipping the 8 surrounding hash probes.
+		const _MERGE_OFFS_X := [-1, 0, 1, -1, 0, 1, -1, 0, 1]
+		const _MERGE_OFFS_Y := [-1, -1, -1, 0, 0, 0, 1, 1, 1]
+		for oi in 9:
+			var ncx: int = cx + _MERGE_OFFS_X[oi]
+			var ncy: int = cy + _MERGE_OFFS_Y[oi]
+			var b := (ncx * 73856093 ^ ncy * 19349663) & MERGE_HASH_MASK
+			var prev_j := -1
+			var j := _merge_head[b]
+			while j >= 0:
+				var nxt := _merge_next[j]
+				if j <= i or shards.state[j] != Population.ALIVE:
+					if prev_j < 0:
+						_merge_head[b] = nxt
+					else:
+						_merge_next[prev_j] = nxt
+					j = nxt
 					continue
-				var list: Array = buckets[key]
-				for j in list:
-					if j <= i or shards.state[j] != Population.ALIVE or shards.type_index[j] != from_tier:
-						continue
-					if anchor.distance_squared_to(shards.pos[j]) <= dist_sq:
-						matches.append(j)
-						if matches.size() >= SHARD_MERGE_GROUP - 1:
-							break
-				if matches.size() >= SHARD_MERGE_GROUP - 1:
-					break
-			if matches.size() >= SHARD_MERGE_GROUP - 1:
+				if _merge_cx[j] == ncx and _merge_cy[j] == ncy \
+						and shards.type_index[j] == from_tier \
+						and anchor.distance_squared_to(spos[j]) <= dist_sq:
+					if found == 0: m0 = j
+					elif found == 1: m1 = j
+					elif found == 2: m2 = j
+					else: m3 = j
+					found += 1
+					if found >= need:
+						break
+				prev_j = j
+				j = nxt
+			if found >= need:
 				break
-		if matches.size() >= SHARD_MERGE_GROUP - 1:
+		if found >= need:
 			shards.type_index[i] = to_tier
 			shards.integrity[i] = new_xp
 			shards.radius[i] = new_radius
-			for j in matches:
-				shards.state[j] = Population.DEAD
+			shards.state[m0] = Population.DEAD
+			if need >= 2: shards.state[m1] = Population.DEAD
+			if need >= 3: shards.state[m2] = Population.DEAD
+			if need >= 4: shards.state[m3] = Population.DEAD
 			merged_any = true
+	for tk in touched_n:
+		_merge_head[_merge_touched[tk]] = -1
 	if merged_any:
 		var k := 0
 		while k < shards.count:
@@ -3328,20 +3445,24 @@ func _age_fx(dt: float) -> void:
 			i += 1
 
 func _step3_rebuild() -> void:
-	_pos_arrays[Grid.Pop.ENEMY] = enemies.pos
-	_pos_arrays[Grid.Pop.PROJECTILE] = projectiles.pos
-	_pos_arrays[Grid.Pop.BOTNET] = botnet.pos
-	_pos_arrays[Grid.Pop.SHARD] = shards.pos
-	_counts[Grid.Pop.ENEMY] = enemies.count
-	_counts[Grid.Pop.PROJECTILE] = projectiles.count
-	_counts[Grid.Pop.BOTNET] = botnet.count
-	_counts[Grid.Pop.SHARD] = shards.count
-	# Rebuilt whole, every tick.
-	for i in enemies.count:
-		_no_grid[i] = 1 if (enemies.state[i] != Population.ALIVE or _submerged[i] != 0 or _arriving[i] > 0.0 or (not _sentinel_exposed and enemies.type_index[i] == _boss_row)) else 0
-	_skips[Grid.Pop.ENEMY] = _no_grid
+	# Rebuilt whole, every tick. Only enemies live in the spatial grid: nobody
+	# queries projectiles or botnet from it, and shards are only tested near
+	# the 1-4 LIVE players via direct AABB scan. Keeping the grid enemies-only
+	# cuts rebuild work 4x and keeps every enemy query free of non-enemy cells.
+	var en := enemies.count
+	var estate := enemies.state
+	var esub := _submerged
+	var earr := _arriving
+	if _sentinel_exposed:
+		for i in en:
+			_no_grid[i] = 1 if (estate[i] != Population.ALIVE or esub[i] != 0 or earr[i] > 0.0) else 0
+	else:
+		var etype := enemies.type_index
+		var brow := _boss_row
+		for i in en:
+			_no_grid[i] = 1 if (estate[i] != Population.ALIVE or esub[i] != 0 or earr[i] > 0.0 or etype[i] == brow) else 0
 	grid.set_window(_party_window())
-	grid.rebuild(_pos_arrays, _counts, _skips)
+	grid.rebuild_enemies(enemies.pos, en, _no_grid)
 
 ## Grid-reading actions split out of _step2_integrate so NOTHING in the tick
 ## reads `grid` before _step3_rebuild(). That makes `grid` pure intra-tick
@@ -3372,8 +3493,7 @@ func _step3b_post_grid(dt: float, skill_aoe_mask: int) -> void:
 		if projectiles.state[i] != Population.ALIVE:
 			continue
 		if _mine_left[i] > 0.0:
-			if grid.query_radius_into(projectiles.pos[i], MINE_TRIGGER, _buf,
-					Grid.M_ENEMY) > 0:
+			if grid.has_enemy_in_radius(projectiles.pos[i], MINE_TRIGGER):
 				var mo := _resolved(_proj_owner[i])
 				_detonate(i, mo.radius if mo != null else 0.0)
 			continue
@@ -3393,27 +3513,57 @@ func _step3b_post_grid(dt: float, skill_aoe_mask: int) -> void:
 					_proj_reacquire[i] = HOMING_RETRY
 	var nlive := _live_pos.size()
 	if _magnet_timer <= 0.0 and nlive > 0 and shards.count > 0:
-		for k in nlive:
-			var ms: int = _live_of[k]
-			var sp := _live_pos[k]
-			var reach := pickup_radius[ms] * 2.2
-			var n := grid.query_radius_into(sp, reach, _buf, Grid.M_SHARD)
-			for j in mini(n, _buf.size()):
-				var si := Grid.index_of(_buf[j])
-				if si >= shards.count or shards.state[si] != Population.ALIVE:
+		var spos_arr := shards.pos
+		var sstate_arr := shards.state
+		var scount := shards.count
+		var pull_step := 300.0 * dt
+		if nlive == 1:
+			var sp := _live_pos[0]
+			var reach := pickup_radius[_live_of[0]] * 2.2
+			var reach2 := reach * reach
+			var min_x := sp.x - reach
+			var max_x := sp.x + reach
+			var min_y := sp.y - reach
+			var max_y := sp.y + reach
+			for si in scount:
+				var spos := spos_arr[si]
+				if spos.x < min_x or spos.x > max_x or spos.y < min_y or spos.y > max_y:
 					continue
-				var spos := shards.pos[si]
-				var mine := true
-				var md := spos.distance_squared_to(sp)
-				for k2 in nlive:
-					if k2 != k and spos.distance_squared_to(_live_pos[k2]) < md:
-						mine = false
-						break
-				if not mine:
+				if sstate_arr[si] != Population.ALIVE:
 					continue
 				var d := sp - spos
 				if d.length() < reach:
 					shards.pos[si] += d.normalized() * 300.0 * dt
+		else:
+			var min_x := INF
+			var max_x := -INF
+			var min_y := INF
+			var max_y := -INF
+			for k in nlive:
+				var p := _live_pos[k]
+				var r := pickup_radius[_live_of[k]] * 2.2
+				if p.x - r < min_x: min_x = p.x - r
+				if p.x + r > max_x: max_x = p.x + r
+				if p.y - r < min_y: min_y = p.y - r
+				if p.y + r > max_y: max_y = p.y + r
+			for si in scount:
+				var spos := spos_arr[si]
+				if spos.x < min_x or spos.x > max_x or spos.y < min_y or spos.y > max_y:
+					continue
+				if sstate_arr[si] != Population.ALIVE:
+					continue
+				var best_k := 0
+				var best_d2 := spos.distance_squared_to(_live_pos[0])
+				for k2 in range(1, nlive):
+					var d2 := spos.distance_squared_to(_live_pos[k2])
+					if d2 < best_d2:
+						best_d2 = d2
+						best_k = k2
+				var reach := pickup_radius[_live_of[best_k]] * 2.2
+				if best_d2 < reach * reach:
+					var d := _live_pos[best_k] - spos
+					if d.length() < reach:
+						shards.pos[si] += d.normalized() * 300.0 * dt
 
 ## The world rectangle the spatial grid covers this tick: the bounding box of
 ## every LIVE slot grown by half a GRID_WINDOW on every side, never smaller than
@@ -3464,21 +3614,13 @@ func _step4_steer() -> void:
 			enemies.force[i] = Vector2.ZERO
 			i += STEER_SLICES
 			continue
-		var n := grid.query_radius_into(here, SEPARATION_RADIUS, _buf, Grid.M_ENEMY)
-		var push := Vector2.ZERO
-		for k in mini(n, _buf.size()):
-			var j := Grid.index_of(_buf[k])
-			if j == i:
-				continue
-			var d := here - enemies.pos[j]
-			var dl := d.length()
-			if dl > 0.001:
-				push += d / dl * (SEPARATION_RADIUS - dl)
-		if enemy_types[enemies.type_index[i]].behaviour == EnemyTable.Behaviour.CHASE:
+		var push := grid.separation_push(here, SEPARATION_RADIUS, i)
+		var beh: int = enemy_types[enemies.type_index[i]].behaviour
+		if beh == EnemyTable.Behaviour.CHASE:
 			var over := (push * 2.2).length_squared() > CHASE_JOSTLE_FORCE * CHASE_JOSTLE_FORCE
 			if over and _chase_jostling[i] == 0: feel.emit_voice(Feel.VOICE_CHASE)
 			_chase_jostling[i] = 1 if over else 0
-		var avoid_dir := (here - player_pos[ts]) if enemy_types[enemies.type_index[i]].behaviour == EnemyTable.Behaviour.COURIER else (player_pos[ts] - here)
+		var avoid_dir := (here - player_pos[ts]) if beh == EnemyTable.Behaviour.COURIER else (player_pos[ts] - here)
 		enemies.force[i] = push * 2.2 + terrain.avoid(here, avoid_dir)
 		i += STEER_SLICES
 
@@ -3906,12 +4048,9 @@ func _step6_detect(dt: float) -> void:
 						if _proj_pierce[i] < 0:
 							_expire_projectile(i)
 							continue
-		var n := grid.query_radius_into(projectiles.pos[i],
-			PROJECTILE_RADIUS + ENEMY_RADIUS, _buf, Grid.M_ENEMY)
-		for k in mini(n, _buf.size()):
-			var j := Grid.index_of(_buf[k])
-			if j == _proj_last[i]:
-				continue
+		var j := grid.query_first_enemy(projectiles.pos[i],
+			PROJECTILE_RADIUS + ENEMY_RADIUS, _proj_last[i])
+		if j >= 0:
 			var ei := _proj_owner[i]
 			var pr := _resolved(ei)
 			if pr != null:
@@ -3925,44 +4064,70 @@ func _step6_detect(dt: float) -> void:
 				# the blast — _proj_last gates the contact sweep, not the blast —
 				# so a blast build's single-target damage is doubled on impact.
 				_expire_projectile(i)
-			break
 
 	# Botnet auras.
+	var egen := enemies.generation
+	var bpos := botnet.pos
+	var brat := _botnet_ratio
+	var buf_cap := _buf.size()
 	for i in botnet.count:
-		var n2 := grid.query_radius_into(botnet.pos[i], 70.0, _buf, Grid.M_ENEMY)
-		for k in mini(n2, _buf.size()):
-			var j := Grid.index_of(_buf[k])
-			queue.append(HitQueue.Kind.DAMAGE, -1, j, enemies.generation[j],
-				_botnet_ratio[i] * dt)
+		var n2 := grid.query_radius_into(bpos[i], 70.0, _buf, Grid.M_ENEMY)
+		if n2 > 0:
+			queue.append_unowned_damage_batch(_buf, mini(n2, buf_cap), egen, brat[i] * dt)
 
 	# Player contact and pickups, for EVERY LIVE slot independently. Enemies are
 	# not physics bodies, so contact is a grid query — an Area2D cannot overlap
 	# a packed array. A shard goes to the first slot to reach it in slot order:
 	# a later slot's query sees it already DEAD and skips it, so nothing is
 	# collected twice.
+	var p_min_x := INF
+	var p_max_x := -INF
+	var p_min_y := INF
+	var p_max_y := -INF
+	var any_live_pick := false
 	for s in SessionRules.MAX_PLAYERS:
 		if slot_state[s] != SlotState.LIVE:
 			continue
 		var lp := player_pos[s]
 		if player_iframe[s] <= 0.0:
-			var n3 := grid.query_radius_into(lp, PLAYER_RADIUS + ENEMY_RADIUS,
-				_buf, Grid.M_ENEMY)
-			if n3 > 0:
-				var t = enemy_types[enemies.type_index[Grid.index_of(_buf[0])]]
+			var hit_e := grid.query_first_enemy(lp, PLAYER_RADIUS + ENEMY_RADIUS, -1)
+			if hit_e >= 0:
+				var t = enemy_types[enemies.type_index[hit_e]]
 				_damage_player(s, t.contact_damage * SessionRules.security_dmg_mult(security_level))
 		var pr := pickup_radius[s]
-		var pr2 := pr * pr
-		# Pad broadphase query by 12 px to cover shards pulled toward the player
-		# in _step3b_post_grid after _step3_rebuild, then verify exact distance.
-		var n4 := grid.query_radius_into(lp, pr + 12.0, _buf, Grid.M_SHARD)
-		for k in mini(n4, _buf.size()):
-			var sj := Grid.index_of(_buf[k])
-			if sj >= shards.count or shards.state[sj] != Population.ALIVE:
+		if lp.x - pr < p_min_x: p_min_x = lp.x - pr
+		if lp.x + pr > p_max_x: p_max_x = lp.x + pr
+		if lp.y - pr < p_min_y: p_min_y = lp.y - pr
+		if lp.y + pr > p_max_y: p_max_y = lp.y + pr
+		any_live_pick = true
+	if any_live_pick and shards.count > 0:
+		var spos_arr := shards.pos
+		var sstate_arr := shards.state
+		var scount := shards.count
+		var cand_n := 0
+		var cap := _buf.size()
+		for sj in scount:
+			var spos := spos_arr[sj]
+			if spos.x < p_min_x or spos.x > p_max_x or spos.y < p_min_y or spos.y > p_max_y:
 				continue
-			if shards.pos[sj].distance_squared_to(lp) > pr2:
+			if sstate_arr[sj] != Population.ALIVE:
 				continue
-			shards.state[sj] = Population.DEAD
-			_gain_xp(maxi(1, roundi(shards.integrity[sj])), s)
+			if cand_n < cap:
+				_buf[cand_n] = sj
+				cand_n += 1
+		if cand_n > 0:
+			for s in SessionRules.MAX_PLAYERS:
+				if slot_state[s] != SlotState.LIVE:
+					continue
+				var lp := player_pos[s]
+				var pr2 := pickup_radius[s] * pickup_radius[s]
+				for k in cand_n:
+					var sj := _buf[k]
+					if shards.state[sj] != Population.ALIVE:
+						continue
+					if spos_arr[sj].distance_squared_to(lp) <= pr2:
+						shards.state[sj] = Population.DEAD
+						_gain_xp(maxi(1, roundi(shards.integrity[sj])), s)
 
 func _damage_player(slot: int, amount: float) -> void:
 	# Triggers BEFORE the subtraction, so an on_damage_taken ward is up for the
@@ -4517,50 +4682,47 @@ func _steps78_drain() -> void:
 			for i in worm_before:
 				if enemies.integrity[i] < worm_before[i]: _worm_boss_hit_this_interval = true
 
-		# Flash every target hit in THIS pass: 0 ..< hit_count, not
-		# hits_before ..< hit_count. `drain_pass` zeroes hit_count on entry
-		# (hit_queue.gd), so `hits_before` holds the PREVIOUS pass's count — a
-		# range built from it is empty whenever a pass lands fewer hits than the
-		# one before, and skips an arbitrary prefix otherwise. Silently, since
-		# the indices stay in bounds.
-		for k in queue.hit_count:
-			var ht := queue.hit_target[k]
-			if ht >= 0 and ht < enemies.count:
-				# One small burst per visible hit, not one per cascade entry.
-				if _hit_flash[ht] < 0.5:
-					var source := _owner_slot(queue.hit_exploit[k])
-					var incoming := enemies.pos[ht] - player_pos[source] if source >= 0 else -enemies.vel[ht]
-					feel.add_impact(enemies.pos[ht], incoming, enemy_types[enemies.type_index[ht]].color)
-				_hit_flash[ht] = 1.0
-				# How solid the thing felt. The player lands hundreds of these
-				# a run, so it is the cheapest channel the game has for
-				# information the HUD would need a health bar per enemy to show.
-				feel.emit(HIT_SOUNDS[_hit_weight[enemies.type_index[ht]]])
-				if _numbers_pref:
-					var hr := _resolved(queue.hit_exploit[k])
-					var dmg: float = hr.damage if hr != null else 0.0
-					if dmg >= 1.0:
-						feel.add_number(enemies.pos[ht], "%d" % int(dmg),
-							Color(1.0, 1.9, 1.4))
-
-		# ON_HIT fires per hit on an OPEN target, regardless of outcome. Gating
-		# it on death makes the cascade the fire budget exists for impossible.
-		# Fires on ANY hit the player landed, not only the owning exploit's.
-		# Self-attribution makes ON_HIT depend on its own output, which cannot
-		# bootstrap. Fired once per pass, not once per hit, so a 300-enemy aura
-		# cannot turn one tick into N**8 events.
-		if queue.hit_count > 0:
-			# For each SLOT that landed a hit this pass — any exploit of that
-			# slot's build, not only the one that hit, because self-attribution
-			# cannot bootstrap — but never another player's build.
+		# Flash every target hit in THIS pass. Deduplicate hit SFX by weight
+		# class per pass (Sfx rate-limits per id anyway) and skip owner/damage
+		# lookups for unowned (-1) botnet/zone hits.
+		var hit_n := queue.hit_count
+		if hit_n > 0:
+			var hit_t := queue.hit_target
+			var hit_ex := queue.hit_exploit
+			var ecnt := enemies.count
+			var etypes := enemies.type_index
+			var epos_h := enemies.pos
+			var evel_h := enemies.vel
+			var hit_sound_mask := 0
 			var hit_mask := 0
-			for k in queue.hit_count:
-				var hs := _owner_slot(queue.hit_exploit[k])
+			var show_nums := _numbers_pref
+			for k in hit_n:
+				var ht := hit_t[k]
+				if ht < 0 or ht >= ecnt:
+					continue
+				var he := hit_ex[k]
+				var hs := _owner_slot(he) if he >= 0 else -1
 				if hs >= 0:
 					hit_mask |= 1 << hs
-			for s in SessionRules.MAX_PLAYERS:
-				if (hit_mask & (1 << s)) != 0:
-					_fire_trigger_for(s, Module.TriggerKind.ON_HIT)
+				var ti_h := etypes[ht]
+				if _hit_flash[ht] < 0.5:
+					var incoming := epos_h[ht] - player_pos[hs] if hs >= 0 else -evel_h[ht]
+					feel.add_impact(epos_h[ht], incoming, _enemy_color[ti_h])
+				_hit_flash[ht] = 1.0
+				hit_sound_mask |= 1 << _hit_weight[ti_h]
+				if show_nums and he >= 0:
+					var hr := _resolved(he)
+					var dmg: float = hr.damage if hr != null else 0.0
+					if dmg >= 1.0:
+						feel.add_number(epos_h[ht], "%d" % int(dmg),
+							Color(1.0, 1.9, 1.4))
+			for w in 3:
+				if (hit_sound_mask & (1 << w)) != 0:
+					feel.emit(HIT_SOUNDS[w])
+			if hit_mask != 0:
+				for s in SessionRules.MAX_PLAYERS:
+					if (hit_mask & (1 << s)) != 0:
+						_fire_trigger_for(s, Module.TriggerKind.ON_HIT)
 
 		# Break only when nothing resolved AND nothing new is queued. Breaking on
 		# resolved_n alone discarded the events ON_HIT had just appended one line
@@ -4569,14 +4731,12 @@ func _steps78_drain() -> void:
 		if resolved_n == 0 and queue.count == 0:
 			break
 
-		# Consume each verdict as it is dispatched. outcome[] persists for the
-		# whole tick and enemies.state[] until step 9, so an enemy resolved in
-		# pass 1 matched again in every later pass: kills, shards, ON_KILL
-		# cascades, lifesteal and botnet spawns all multiplied by cascade depth.
-		# HitQueue held "adjudicated exactly once"; this loop, its only consumer,
-		# broke it.
+		# Consume each verdict as it is dispatched (sparse resolved_ids in
+		# ascending index order, avoiding an O(enemies.count) scan per pass).
 		if resolved_n > 0:
-			for i in enemies.count:
+			var rids := queue.resolved_ids
+			for rk in resolved_n:
+				var i := rids[rk]
 				var o := queue.outcome[i]
 				if o == HitQueue.Outcome.NONE:
 					continue
@@ -5947,116 +6107,155 @@ func _build_renderers() -> void:
 	_prime_constant_instances(_mm_botnet, 17.0, Color(1.6, 0.5, 1.6))
 
 func _update_renderers() -> void:
+	const ISO_Y := ISO_K * 0.5
+	const CORR_COL := Color(1.5, 0.25, 1.5)
+	const FLASH_COL := Color(2.4, 2.4, 2.4)
+	const PROJ_COL_DEFAULT := Color(1.1, 1.7, 1.4)
+	const PROJ_COL_ORBIT := Color(0.7, 2.0, 1.5)
+	const SHARD_COL_0 := Color(0.45, 1.5, 0.95)
+	const SHARD_COL_1 := Color(0.35, 1.85, 2.2)
+	const SHARD_COL_2 := Color(2.1, 1.65, 0.35)
+	const INV17 := 1.0 / 17.0
+	const INV13 := 1.0 / 13.0
+	const HALF_PI := PI * 0.5
+
+	var alpha := _alpha
 	var mm := _mm_enemy.multimesh
-	mm.visible_instance_count = enemies.count
-	# _depth_sort runs in the tick, not here: the order is a property of the
-	# simulation step, and re-bucketing 600 entities per drawn frame would pay
-	# for it 2.4x over on a 144 Hz display.
-	#
-	# The lerps below are inlined rather than routed through _rp — this is the
-	# hot loop at the enemy cap, and a GDScript call per entity is not free.
+	var ecnt := enemies.count
+	mm.visible_instance_count = ecnt
 	var ep := enemies.prev_pos
 	var ec := enemies.pos
-	for n in enemies.count:
-		var i: int = _order[n]
-		var t = enemy_types[enemies.type_index[i]]
-		var boss := enemies.type_index[i] == _boss_row
-		var mini_boss := _is_miniboss(enemies.type_index[i])
-		var s: float = (2.4 if subnet != 2 or _worm_seg[i] == 0 else 1.5) if boss else 1.0
+	var evel := enemies.vel
+	var etype := enemies.type_index
+	var ecorr := enemies.corruption
+	var ehp := enemies.integrity
+	var order := _order
+	var thr := thresholds
+	var imb := _is_miniboss_type
+	var ecol := _enemy_color
+	var eshaded := _enemy_shaded_color
+	var eglyph := _enemy_glyph
+	var ebeh := _enemy_behaviour
+	var wseg := _worm_seg
+	var wid := _worm_id
+	var esub := _submerged
+	var earr := _arriving
+	var eflash := _hit_flash
+	var eshp := _spawn_hp
+	var brow := _boss_row
+	var fb_idx := _fork_bomb_index
+	var sub_n := subnet
+	var ch_beh := EnemyTable.Behaviour.CHARGER
+	for n in ecnt:
+		var i: int = order[n]
+		var ti := etype[i]
+		var boss := ti == brow
+		var mini_boss := imb[ti] != 0
+		var s: float = (2.4 if sub_n != 2 or wseg[i] == 0 else 1.5) if boss else 1.0
 		if mini_boss:
 			s = 1.5
-			if enemies.type_index[i] == _fork_bomb_index:
+			if ti == fb_idx:
 				s -= 0.18 * _split_gen[i]
-		# A submerged ambusher is out of the grid, so it cannot be hit and cannot
-		# hurt you. Drawing it anyway would be the game lying about that.
-		if _submerged[i] != 0:
+		if esub[i] != 0:
 			s = 0.0
-		# _arriving is read HERE, separately: the union built in _step3_rebuild
-		# is the grid's, and this site tests _submerged directly. Without its own
-		# read the boss would draw at full size through the entire charge, before
-		# the materialise ramp began.
-		elif _arriving[i] > 0.0:
-			if _arriving[i] > ARRIVAL_POP:
+		elif earr[i] > 0.0:
+			if earr[i] > ARRIVAL_POP:
 				s = 0.0
 			else:
-				# 0 -> full with a little overshoot, so it lands rather than
-				# fades in.
-				var k: float = 1.0 - _arriving[i] / ARRIVAL_POP
+				var k: float = 1.0 - earr[i] / ARRIVAL_POP
 				s *= 1.0 + 0.35 * sin(k * PI) - (1.0 - k) * 0.15
 				s *= k * (2.0 - k)
+		var p := ep[i].lerp(ec[i], alpha)
 		mm.set_instance_transform_2d(n, Transform2D(Vector2(s, 0.0), Vector2(0.0, s),
-			to_iso(ep[i].lerp(ec[i], _alpha))))
-		var frac: float = clampf(enemies.corruption[i] / maxf(thresholds[enemies.type_index[i]], 0.001), 0.0, 1.0)
-		var shade := 1.15
-		if _worm_id[i] != 0 and _worm_seg[i] != 0:
-			shade = 1.15 * (0.82 - 0.07 * mini(_worm_seg[i], 4))
-		# Flash composes ON TOP of the corruption tint rather than replacing it:
-		# an enemy that is both nearly flipped and just hit is telling the
-		# player two true things.
-		var col: Color = t.color.lerp(Color(1.5, 0.25, 1.5), frac) * shade
-		if _hit_flash[i] > 0.0:
-			col = col.lerp(Color(2.4, 2.4, 2.4), _hit_flash[i] * 0.75)
+			Vector2((p.x - p.y) * ISO_K, (p.x + p.y) * ISO_Y)))
+		var corr := ecorr[i]
+		var is_worm_seg := wid[i] != 0 and wseg[i] != 0
+		var col: Color
+		if corr <= 0.0 and not is_worm_seg:
+			col = eshaded[ti]
+		else:
+			var frac: float = clampf(corr / maxf(thr[ti], 0.001), 0.0, 1.0)
+			var shade := 1.15 * (0.82 - 0.07 * mini(wseg[i], 4)) if is_worm_seg else 1.15
+			col = ecol[ti].lerp(CORR_COL, frac) * shade if frac > 0.0 else ecol[ti] * shade
+		var fl := eflash[i]
+		if fl > 0.0:
+			col = col.lerp(FLASH_COL, fl * 0.75)
 		mm.set_instance_color(n, col)
-		# The armor follows actual movement; a committed charge follows its
-		# locked aim. In particular, the filter's visible shield agrees with
-		# _facing_scale, which adjudicates protection from enemies.vel.
-		var heading: Vector2 = enemies.vel[i]
-		if t.behaviour == EnemyTable.Behaviour.CHARGER and _ai_phase[i] == CH_DASH:
+		var heading: Vector2 = evel[i]
+		if ebeh[ti] == ch_beh and _ai_phase[i] == CH_DASH:
 			heading = _ai_aim[i]
-		var angle := to_iso(heading).angle() + PI * 0.5 if heading.length_squared() > 0.01 else 0.0
-		# Integrity powers the boss's armor segments in the material itself.
-		# Read spawn HP so subnet scaling and fork children share the same range.
+		var angle := Vector2((heading.x - heading.y) * ISO_K, (heading.x + heading.y) * ISO_Y).angle() + HALF_PI if heading.length_squared() > 0.01 else 0.0
 		var integrity := 1.0
 		if boss or mini_boss:
-			integrity = clampf(enemies.integrity[i] / maxf(_spawn_hp[i], 0.001), 0.0, 1.0)
-		mm.set_instance_custom_data(n, Color(float(t.glyph), angle, float(i % 17) / 17.0, integrity))
+			integrity = clampf(ehp[i] / maxf(eshp[i], 0.001), 0.0, 1.0)
+		mm.set_instance_custom_data(n, Color(eglyph[ti], angle, float(i % 17) * INV17, integrity))
+
 	mm = _mm_proj.multimesh
-	mm.visible_instance_count = projectiles.count
-	# Glyph and colour per frame: spawn happens inside the tick, which may not
-	# touch a renderer node, and slots recycle. Mines pulse to show they are
-	# armed; packet orientation follows flight. Bounded by MAX_PROJECTILES.
+	var pcnt := projectiles.count
+	mm.visible_instance_count = pcnt
 	var beat := 0.5 + 0.5 * sin(Time.get_ticks_msec() * 0.006)
+	var mine_col := Color(2.0, 1.1, 0.4).lerp(Color(2.2, 1.3, 0.5), beat)
 	var pp := projectiles.prev_pos
 	var pc := projectiles.pos
-	for i in projectiles.count:
+	var pvel := projectiles.vel
+	var pmine := _mine_left
+	var porbit := _orbit_left
+	for i in pcnt:
 		var projectile_scale := 1.0
-		var angle := to_iso(projectiles.vel[i]).angle() + PI * 0.5
 		var glyph := 14.0
-		var col := Color(1.1, 1.7, 1.4)
-		if _mine_left[i] > 0.0:
+		var col := PROJ_COL_DEFAULT
+		var angle: float
+		if pmine[i] > 0.0:
 			glyph = 4.0
 			projectile_scale = 1.55
 			angle = 0.0
-			col = Color(2.0, 1.1, 0.4).lerp(Color(2.2, 1.3, 0.5), beat)
-		elif _orbit_left[i] > 0.0:
-			glyph = 15.0
-			projectile_scale = 1.5
-			col = Color(0.7, 2.0, 1.5)
+			col = mine_col
+		else:
+			var pv := pvel[i]
+			angle = Vector2((pv.x - pv.y) * ISO_K, (pv.x + pv.y) * ISO_Y).angle() + HALF_PI
+			if porbit[i] > 0.0:
+				glyph = 15.0
+				projectile_scale = 1.5
+				col = PROJ_COL_ORBIT
+		var p := pp[i].lerp(pc[i], alpha)
 		mm.set_instance_transform_2d(i, Transform2D(Vector2(projectile_scale, 0.0), Vector2(0.0, projectile_scale),
-			to_iso(pp[i].lerp(pc[i], _alpha))))
-		mm.set_instance_custom_data(i, Color(glyph, angle, float(i % 13) / 13.0, 0.0))
+			Vector2((p.x - p.y) * ISO_K, (p.x + p.y) * ISO_Y)))
+		mm.set_instance_custom_data(i, Color(glyph, angle, float(i % 13) * INV13, 0.0))
 		mm.set_instance_color(i, col)
+
 	mm = _mm_shard.multimesh
-	mm.visible_instance_count = shards.count
-	# Cache packed arrays just as the enemy pass does above. Tier-0 stays green,
-	# Tier-1 cyan (5 XP), Tier-2 gold (25 XP).
+	var scnt := shards.count
+	mm.visible_instance_count = scnt
 	var sp := shards.prev_pos
 	var sc := shards.pos
 	var st := shards.type_index
-	for i in shards.count:
+	var prev_scnt := _shard_mm_count
+	for i in scnt:
+		var cpos := sc[i]
+		var ppos := sp[i]
 		var tier := st[i]
+		if i < prev_scnt and ppos == cpos and _shard_mm_pos[i] == cpos and _shard_mm_tier[i] == tier:
+			continue
+		var p := cpos if ppos == cpos else ppos.lerp(cpos, alpha)
 		var sh_scale := 1.0 if tier == 0 else (1.35 if tier == 1 else 1.75)
-		var sh_col := Color(0.45, 1.5, 0.95) if tier == 0 else (Color(0.35, 1.85, 2.2) if tier == 1 else Color(2.1, 1.65, 0.35))
 		mm.set_instance_transform_2d(i, Transform2D(Vector2(sh_scale, 0.0), Vector2(0.0, sh_scale),
-			to_iso(sp[i].lerp(sc[i], _alpha))))
-		mm.set_instance_color(i, sh_col)
+			Vector2((p.x - p.y) * ISO_K, (p.x + p.y) * ISO_Y)))
+		if i >= prev_scnt or _shard_mm_tier[i] != tier:
+			var sh_col := SHARD_COL_0 if tier == 0 else (SHARD_COL_1 if tier == 1 else SHARD_COL_2)
+			mm.set_instance_color(i, sh_col)
+			_shard_mm_tier[i] = tier
+		_shard_mm_pos[i] = p
+	_shard_mm_count = scnt
+
 	mm = _mm_botnet.multimesh
-	mm.visible_instance_count = botnet.count
+	var bcnt := botnet.count
+	mm.visible_instance_count = bcnt
 	var bp := botnet.prev_pos
 	var bc := botnet.pos
-	for i in botnet.count:
+	for i in bcnt:
+		var p := bp[i].lerp(bc[i], alpha)
 		mm.set_instance_transform_2d(i, Transform2D(Vector2.RIGHT, Vector2.DOWN,
-			to_iso(bp[i].lerp(bc[i], _alpha))))
+			Vector2((p.x - p.y) * ISO_K, (p.x + p.y) * ISO_Y)))
 
 ## Counting sort into screen-depth bands. O(n) with no comparisons, which is
 ## what makes per-entity depth ordering affordable at the enemy cap.
@@ -6887,6 +7086,14 @@ func _build_manifest() -> void:
 			"_band_count": "scratch for _depth_sort",
 			"thresholds": "derived: _refresh_thresholds from subnet",
 			"enemy_types": "constant", "resolved": "derived: _recompile on restore",
+			"_enemy_speed": "constant", "_enemy_behaviour": "constant",
+			"_enemy_color": "constant", "_enemy_shaded_color": "constant",
+			"_enemy_glyph": "constant", "_enemy_contact_dmg": "constant",
+			"_merge_head": "scratch", "_merge_next": "scratch",
+			"_merge_cx": "scratch", "_merge_cy": "scratch",
+			"_merge_touched": "scratch", "_merge_elig": "scratch",
+			"_shard_mm_pos": "presentation", "_shard_mm_tier": "presentation",
+			"_shard_mm_count": "presentation",
 			"_buf": "scratch", "_counts": "scratch", "_pos_arrays": "scratch",
 			"_skips": "scratch", "_unlocked": "derived from the descriptor counters",
 			"input_override": "test seam", "aim_override": "test seam", "skill_override": "test seam",
@@ -6926,6 +7133,9 @@ func _build_manifest() -> void:
 			"_spawners": "immutable: reserved entry positions derived during generate",
 			"gates": "immutable layout; open flags carried by @gate_open",
 			"_blocks": "derived from gate state: set_gate_open_flags rebuilds",
+			"_has_blocks": "derived from _blocks", "_bx0": "derived from _blocks",
+			"_by0": "derived from _blocks", "_bx1": "derived from _blocks",
+			"_by1": "derived from _blocks",
 			"dist_from_gate": "derived: restore_collapse when CLEARED",
 			"max_dist": "derived", "voided": "derived: restore_collapse voids the prefix",
 			"_collapse_order": "derived", "_collapse_dist": "derived",
@@ -6938,7 +7148,8 @@ func _build_manifest() -> void:
 		"director": {"waves": "constant"},
 		"flow_field": {"_queue": "scratch"},
 		"grid": {
-			"cell_size": "rebuilt before first read", "_cols": "rebuilt",
+			"cell_size": "rebuilt before first read", "_inv_cell": "constant",
+			"_enemies_only": "rebuilt", "_cols": "rebuilt",
 			"_rows": "rebuilt", "_ncells": "rebuilt", "_origin": "rebuilt",
 			"_max_cols": "constant", "_max_rows": "constant", "_max_cells": "constant",
 			"_cell_start": "rebuilt", "_cell_count": "rebuilt", "_cursor": "rebuilt",
@@ -6955,6 +7166,9 @@ func _build_manifest() -> void:
 			"killer_exploit": "begin_tick", "flipper_exploit": "begin_tick",
 			"hit_exploit": "per pass", "hit_target": "per pass", "hit_count": "per pass",
 			"execute_best": "per pass", "execute_by": "per pass",
+			"_marked_ids": "per pass", "_marked_n": "per pass",
+			"_exec_ids": "per pass", "_exec_n": "per pass",
+			"resolved_ids": "per pass", "resolved_count": "per pass",
 		},
 		"lockstep": {
 			"executed": "set from the snapshot label: after_tick + 1",

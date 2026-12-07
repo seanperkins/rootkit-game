@@ -69,6 +69,16 @@ var hit_count: int = 0
 var execute_best: PackedFloat32Array
 var execute_by: PackedInt32Array
 
+## Sparse active-index lists built inside drain_pass so adjudication and caller
+## outcome dispatch only touch marked / resolved entities instead of scanning
+## all `pop.count` slots every pass.
+var _marked_ids: PackedInt32Array
+var _marked_n: int = 0
+var _exec_ids: PackedInt32Array
+var _exec_n: int = 0
+var resolved_ids: PackedInt32Array
+var resolved_count: int = 0
+
 func _init(capacity: int, entity_capacity: int) -> void:
 	_capacity = capacity
 	kind.resize(capacity)
@@ -84,6 +94,9 @@ func _init(capacity: int, entity_capacity: int) -> void:
 	flipper_exploit.resize(entity_capacity)
 	execute_best.resize(entity_capacity)
 	execute_by.resize(entity_capacity)
+	_marked_ids.resize(entity_capacity)
+	_exec_ids.resize(entity_capacity)
+	resolved_ids.resize(entity_capacity)
 
 func begin_tick() -> void:
 	count = 0
@@ -115,6 +128,26 @@ func append(k: int, exploit: int, tgt: int, gen: int, amt: float) -> bool:
 	count += 1
 	return true
 
+## Bulk unowned DAMAGE append for botnet auras: avoids O(hits) per-event
+## method-call overhead while producing bit-identical queue entries and counts.
+func append_unowned_damage_batch(targets: PackedInt32Array, n: int,
+		gen: PackedInt32Array, amt: float) -> void:
+	var c := count
+	var cap := _capacity
+	var dmg_kind := Kind.DAMAGE
+	for k in n:
+		if c >= cap:
+			dropped += (n - k)
+			break
+		var j := targets[k] & Grid.INDEX_MASK
+		kind[c] = dmg_kind
+		source_exploit[c] = -1
+		target[c] = j
+		target_generation[c] = gen[j]
+		amount[c] = amt
+		c += 1
+	count = c
+
 ## Applies every queued event to `pop`, then adjudicates each entity this pass
 ## marked. Returns the number adjudicated. Events are consumed.
 ## `max_hp`, `execute` and `immune_type` are optional so every existing caller
@@ -124,71 +157,89 @@ func drain_pass(pop: Population, thresholds: PackedFloat32Array,
 		max_hp: PackedFloat32Array = PackedFloat32Array(),
 		execute: PackedFloat32Array = PackedFloat32Array(),
 		immune_type: PackedByteArray = PackedByteArray()) -> int:
-	# hit_count is PER PASS. It was reset only in begin_tick while the arrays
-	# are sized for a single pass's events, so eight passes could drive the
-	# write index to 7200 + 7*1800 = 19800 into a 7200-element array — an
-	# out-of-bounds write aborting the drain mid-tick at max density.
 	hit_count = 0
-	# Gated on a threshold actually being SET, not merely on the arrays being
-	# passed: run.gd sizes `execute` to resolved.size() (>= 1) and `max_hp` to
-	# MAX_ENEMIES, so a bare size check is true for every build in the game.
+	_marked_n = 0
+	_exec_n = 0
+	resolved_count = 0
 	var executes := false
 	for x in execute:
 		if x > 0.0:
 			executes = true
 			break
 	executes = executes and max_hp.size() > 0
-	if executes:
-		execute_best.fill(0.0)
-		execute_by.fill(-1)
+
+	var pcount := pop.count
+	var pstate := pop.state
+	var pgen := pop.generation
+	var ptype := pop.type_index
+	var exec_sz := execute.size()
 
 	# --- apply -------------------------------------------------------------
 	for e in count:
 		var i := target[e]
-		if i < 0 or i >= pop.count:
+		if i < 0 or i >= pcount:
 			continue
-		if pop.state[i] != Population.ALIVE:
+		if pstate[i] != Population.ALIVE:
 			continue
-		if pop.generation[i] != target_generation[e]:
+		if pgen[i] != target_generation[e]:
 			continue          # stale event from a recycled slot
-		if adjudication[i] == CLOSED:
+		var adj := adjudication[i]
+		if adj == CLOSED:
 			continue          # rule 1: a closed entity takes nothing further
 
+		var se := source_exploit[e]
 		if kind[e] == Kind.DAMAGE:
 			# A marked entity takes no further damage, but is not closed, so
 			# corruption arriving later in this same pass still counts.
-			if adjudication[i] == OPEN:
+			if adj == OPEN:
 				pop.integrity[i] -= amount[e]
 				if pop.integrity[i] <= 0.0:
 					adjudication[i] = MARKED
-					killer_exploit[i] = source_exploit[e]
-			hit_exploit[hit_count] = source_exploit[e]
+					killer_exploit[i] = se
+					_marked_ids[_marked_n] = i
+					_marked_n += 1
+			hit_exploit[hit_count] = se
 			hit_target[hit_count] = i
 			hit_count += 1
-			if executes:
-				var se := source_exploit[e]
-				if se >= 0 and se < execute.size() and execute[se] > execute_best[i]:
-					execute_best[i] = execute[se]
-					execute_by[i] = se
+			if executes and se >= 0 and se < exec_sz:
+				var ex_thr := execute[se]
+				if ex_thr > 0.0:
+					if execute_best[i] == 0.0:
+						_exec_ids[_exec_n] = i
+						_exec_n += 1
+					if ex_thr > execute_best[i]:
+						execute_best[i] = ex_thr
+						execute_by[i] = se
 		else:
-			pop.corruption[i] += amount[e]
-			if pop.corruption[i] >= thresholds[pop.type_index[i]]:
+			var corr := pop.corruption[i] + amount[e]
+			pop.corruption[i] = corr
+			if corr >= thresholds[ptype[i]]:
 				if flipper_exploit[i] == -2:
-					flipper_exploit[i] = source_exploit[e]
-				adjudication[i] = MARKED
+					flipper_exploit[i] = se
+				if adj == OPEN:
+					adjudication[i] = MARKED
+					_marked_ids[_marked_n] = i
+					_marked_n += 1
 
-	# --- adjudicate --------------------------------------------------------
-	var resolved := 0
-	for i in pop.count:
-		# The execute marks in the SAME adjudication that would otherwise have
-		# left the entity alive. A second pass over the survivors would break
-		# "adjudicated exactly once per tick".
-		if executes and adjudication[i] == OPEN and execute_best[i] > 0.0 \
-				and pop.integrity[i] > 0.0 \
-				and pop.integrity[i] < max_hp[i] * execute_best[i] \
-				and not _immune(immune_type, pop.type_index[i]):
-			adjudication[i] = MARKED
-			killer_exploit[i] = execute_by[i]
+	# --- adjudicate (sparse: only touched execute candidates + marked ids) -
+	if _exec_n > 0:
+		for k in _exec_n:
+			var i := _exec_ids[k]
+			var eb := execute_best[i]
+			execute_best[i] = 0.0
+			var eby := execute_by[i]
+			execute_by[i] = -1
+			if adjudication[i] == OPEN and eb > 0.0 \
+					and pop.integrity[i] > 0.0 \
+					and pop.integrity[i] < max_hp[i] * eb \
+					and not _immune(immune_type, ptype[i]):
+				adjudication[i] = MARKED
+				killer_exploit[i] = eby
+				_marked_ids[_marked_n] = i
+				_marked_n += 1
+
+	for k in _marked_n:
+		var i := _marked_ids[k]
 		if adjudication[i] != MARKED:
 			continue
 		# Flip wins over death, decided from this pass's accumulated totals.
@@ -199,11 +250,23 @@ func drain_pass(pop: Population, thresholds: PackedFloat32Array,
 			outcome[i] = Outcome.DEAD
 			pop.state[i] = Population.DEAD
 		adjudication[i] = CLOSED
-		resolved += 1
+		resolved_ids[resolved_count] = i
+		resolved_count += 1
+
+	# Preserve ascending index order (identical to scanning 0..<pop.count) so
+	# RNG-consuming death/flip handlers stay bit-identical.
+	if resolved_count > 1:
+		for a in range(1, resolved_count):
+			var v := resolved_ids[a]
+			var b := a - 1
+			while b >= 0 and resolved_ids[b] > v:
+				resolved_ids[b + 1] = resolved_ids[b]
+				b -= 1
+			resolved_ids[b + 1] = v
 
 	drained_events += count
 	count = 0
-	return resolved
+	return resolved_count
 
 
 ## Minibosses are exempt. A threshold that deletes fork_bomb, packet_filter,

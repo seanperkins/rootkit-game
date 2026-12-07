@@ -40,8 +40,10 @@ func needs_rebuild(terrain, at: Vector2) -> bool:
 func rebuild(terrain, at: Vector2) -> void:
 	var c: Vector2i = terrain.cell_xy(at)
 	_centre = c
-	_ox = c.x - RADIUS
-	_oy = c.y - RADIUS
+	var ox := c.x - RADIUS
+	var oy := c.y - RADIUS
+	_ox = ox
+	_oy = oy
 	if _dist.size() != SIDE * SIDE:
 		_dist.resize(SIDE * SIDE)
 	if _queue.size() != SIDE * SIDE:
@@ -53,60 +55,88 @@ func rebuild(terrain, at: Vector2) -> void:
 	var solid: PackedByteArray = terrain.solid
 	var tw: int = terrain.w
 	var th: int = terrain.h
-	var start := (c.y - _oy) * SIDE + (c.x - _ox)
+	var x_min := maxi(0, -ox)
+	var x_max := mini(SIDE - 1, tw - 1 - ox)
+	var y_min := maxi(0, -oy)
+	var y_max := mini(SIDE - 1, th - 1 - oy)
+	var slx := c.x - ox
+	var sly := c.y - oy
+	var start := sly * SIDE + slx
 	_dist[start] = 0
-	_queue[0] = start
+	# Pack (ly << 8) | lx so popping costs zero divisions or modulos (SIDE=49 < 256).
+	_queue[0] = (sly << 8) | slx
 	var head := 0
 	var tail := 1
-	while head < tail:
-		var idx := _queue[head]
-		head += 1
-		var lx := idx % SIDE
-		var ly := idx / SIDE
-		var nd := _dist[idx] + 1
-		var gx0 := lx + _ox
-		var gy0 := ly + _oy
-		# Four-way, unrolled: zero temporary array allocations or Variant lookups.
-		if lx + 1 < SIDE:
-			var gx := gx0 + 1
-			if gx >= 0 and gy0 >= 0 and gx < tw and gy0 < th:
+	if not has_voided:
+		while head < tail:
+			var packed := _queue[head]
+			head += 1
+			var lx := packed & 0xFF
+			var ly := packed >> 8
+			var idx := ly * SIDE + lx
+			var nd := _dist[idx] + 1
+			var ci := (ly + oy) * tw + (lx + ox)
+			if lx < x_max:
 				var ni := idx + 1
-				if _dist[ni] > nd:
-					var ci := gy0 * tw + gx
-					if solid[ci] == 0 and (not has_voided or voided[ci] == 0):
-						_dist[ni] = nd
-						_queue[tail] = ni
-						tail += 1
-		if lx - 1 >= 0:
-			var gx := gx0 - 1
-			if gx >= 0 and gy0 >= 0 and gx < tw and gy0 < th:
+				if _dist[ni] > nd and solid[ci + 1] == 0:
+					_dist[ni] = nd
+					_queue[tail] = (ly << 8) | (lx + 1)
+					tail += 1
+			if lx > x_min:
 				var ni := idx - 1
-				if _dist[ni] > nd:
-					var ci := gy0 * tw + gx
-					if solid[ci] == 0 and (not has_voided or voided[ci] == 0):
-						_dist[ni] = nd
-						_queue[tail] = ni
-						tail += 1
-		if ly + 1 < SIDE:
-			var gy := gy0 + 1
-			if gx0 >= 0 and gy >= 0 and gx0 < tw and gy < th:
+				if _dist[ni] > nd and solid[ci - 1] == 0:
+					_dist[ni] = nd
+					_queue[tail] = (ly << 8) | (lx - 1)
+					tail += 1
+			if ly < y_max:
 				var ni := idx + SIDE
-				if _dist[ni] > nd:
-					var ci := gy * tw + gx0
-					if solid[ci] == 0 and (not has_voided or voided[ci] == 0):
-						_dist[ni] = nd
-						_queue[tail] = ni
-						tail += 1
-		if ly - 1 >= 0:
-			var gy := gy0 - 1
-			if gx0 >= 0 and gy >= 0 and gx0 < tw and gy < th:
+				if _dist[ni] > nd and solid[ci + tw] == 0:
+					_dist[ni] = nd
+					_queue[tail] = ((ly + 1) << 8) | lx
+					tail += 1
+			if ly > y_min:
 				var ni := idx - SIDE
-				if _dist[ni] > nd:
-					var ci := gy * tw + gx0
-					if solid[ci] == 0 and (not has_voided or voided[ci] == 0):
-						_dist[ni] = nd
-						_queue[tail] = ni
-						tail += 1
+				if _dist[ni] > nd and solid[ci - tw] == 0:
+					_dist[ni] = nd
+					_queue[tail] = ((ly - 1) << 8) | lx
+					tail += 1
+	else:
+		while head < tail:
+			var packed := _queue[head]
+			head += 1
+			var lx := packed & 0xFF
+			var ly := packed >> 8
+			var idx := ly * SIDE + lx
+			var nd := _dist[idx] + 1
+			var ci := (ly + oy) * tw + (lx + ox)
+			if lx < x_max:
+				var ni := idx + 1
+				var nci := ci + 1
+				if _dist[ni] > nd and solid[nci] == 0 and voided[nci] == 0:
+					_dist[ni] = nd
+					_queue[tail] = (ly << 8) | (lx + 1)
+					tail += 1
+			if lx > x_min:
+				var ni := idx - 1
+				var nci := ci - 1
+				if _dist[ni] > nd and solid[nci] == 0 and voided[nci] == 0:
+					_dist[ni] = nd
+					_queue[tail] = (ly << 8) | (lx - 1)
+					tail += 1
+			if ly < y_max:
+				var ni := idx + SIDE
+				var nci := ci + tw
+				if _dist[ni] > nd and solid[nci] == 0 and voided[nci] == 0:
+					_dist[ni] = nd
+					_queue[tail] = ((ly + 1) << 8) | lx
+					tail += 1
+			if ly > y_min:
+				var ni := idx - SIDE
+				var nci := ci - tw
+				if _dist[ni] > nd and solid[nci] == 0 and voided[nci] == 0:
+					_dist[ni] = nd
+					_queue[tail] = ((ly - 1) << 8) | lx
+					tail += 1
 	_ready = true
 
 func _at(lx: int, ly: int) -> int:

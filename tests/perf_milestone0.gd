@@ -34,6 +34,13 @@ const GATE_TICKS := 30000
 ## so 11 ms of tick (66% of the frame) is the supported ceiling. The previous
 ## 8.0 was an arbitrary number I picked before anything had been measured.
 const BUDGET_MS := 11.0
+## Permanent ratchets from the 100x perf campaign (calibrated against `scale`
+## and gated only when scale <= MAX_CONTENTION). Baselines before cuts:
+## STRESS p95 18.01 ms -> 10.27 ms; FlowField.rebuild 3.57 ms -> 1.26 ms;
+## Subnet-2 Terrain.generate 33.84 ms -> 12.81 ms.
+const STRESS_BUDGET_MS := 14.5
+const FLOW_REBUILD_BUDGET_MS := 2.5
+const TERRAIN_GEN_BUDGET_MS := 24.0
 
 ## Gated on p95, not p99. With 600 samples p99 is six data points and on a
 ## contended machine those six are OS scheduling stalls, not code: back-to-back
@@ -429,11 +436,30 @@ func _initialize() -> void:
 
 	print("  STRESS (all pools at simultaneous cap — a load real play never reaches):")
 	_report(samples, budget, scale)
+	var stress_p95 := _pct(samples, 0.95)
+	var stress_budget: float = STRESS_BUDGET_MS * scale
 	if run.queue.dropped > 0:
 		print("  FAIL — the event queue dropped %d events at cap; determinism needs zero."
 			% run.queue.dropped)
 		quit(1)
 		return
+
+	# Spike ratchets: Subnet-2 Terrain.generate (transfer tick 36) and
+	# FlowField.rebuild (boss ticks).
+	var tg0 := Time.get_ticks_usec()
+	var sub2_tr := Terrain.new(run.ARENA_SIZE, 1, 123456, 2, 0)
+	sub2_tr.generate(123456, Vector2.ZERO)
+	var terrain_gen_ms := float(Time.get_ticks_usec() - tg0) / 1000.0
+	var ff := FlowField.new()
+	var ff_center := sub2_tr.arena().get_center()
+	var ff0 := Time.get_ticks_usec()
+	for _fi in 10:
+		ff._ready = false
+		ff.rebuild(sub2_tr, ff_center)
+	var flow_rebuild_ms := float(Time.get_ticks_usec() - ff0) / 10000.0
+	print("  SPIKES: terrain.generate(sub2)=%.2f ms (norm %.2f ms, ceiling %.1f ms), flow.rebuild=%.3f ms (norm %.3f ms, ceiling %.1f ms)" % [
+		terrain_gen_ms, terrain_gen_ms / scale, TERRAIN_GEN_BUDGET_MS,
+		flow_rebuild_ms, flow_rebuild_ms / scale, FLOW_REBUILD_BUDGET_MS])
 
 	# The gate itself: a real winning run, which is the load that actually exists.
 	print("")
@@ -462,8 +488,17 @@ func _initialize() -> void:
 	elif scale > MAX_CONTENTION:
 		print("  INCONCLUSIVE — machine %.2fx the reference, too contended." % scale)
 		quit(0)
+	elif stress_p95 > stress_budget:
+		print("  FAIL — STRESS p95 %.3f ms exceeds %.3f ms scaled ratchet." % [stress_p95, stress_budget])
+		quit(1)
+	elif terrain_gen_ms > TERRAIN_GEN_BUDGET_MS * scale:
+		print("  FAIL — Terrain.generate %.2f ms exceeds %.2f ms scaled ratchet." % [terrain_gen_ms, TERRAIN_GEN_BUDGET_MS * scale])
+		quit(1)
+	elif flow_rebuild_ms > FLOW_REBUILD_BUDGET_MS * scale:
+		print("  FAIL — FlowField.rebuild %.3f ms exceeds %.3f ms scaled ratchet." % [flow_rebuild_ms, FLOW_REBUILD_BUDGET_MS * scale])
+		quit(1)
 	elif p95 <= budget:
-		print("  PASS — real-run p95 %.3f ms within the %.3f ms scaled budget." % [p95, budget])
+		print("  PASS — real-run p95 %.3f ms within the %.3f ms scaled budget (STRESS p95 %.3f ms <= %.3f ms)." % [p95, budget, stress_p95, stress_budget])
 		print("  GDScript holds. No C# port needed.")
 		quit(0)
 	else:

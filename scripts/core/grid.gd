@@ -27,6 +27,8 @@ static func index_of(tagged: int) -> int:
 	return tagged & INDEX_MASK
 
 var cell_size: float
+var _inv_cell: float
+var _enemies_only := false
 ## The LIVE rectangle: the window rebuild and every query actually walk. It is a
 ## sub-region of the preallocated maximum, resized each tick by set_window.
 var _cols: int
@@ -73,6 +75,7 @@ var _item_cell: PackedInt32Array    # Pass-1 cell index cache, parallel to flat 
 func _init(origin: Vector2, max_size: Vector2, p_cell_size: float,
 		capacity: int) -> void:
 	cell_size = p_cell_size
+	_inv_cell = 1.0 / p_cell_size
 	_max_cols = int(ceil(max_size.x / cell_size))
 	_max_rows = int(ceil(max_size.y / cell_size))
 	_max_cells = _max_cols * _max_rows
@@ -120,6 +123,7 @@ func live_cell_count() -> int:
 ## drain and no third Population state.
 func rebuild(pos_arrays: Array, counts: PackedInt32Array,
 		skips: Array = []) -> void:
+	_enemies_only = false
 	var npops := counts.size()
 
 	# Native fill over the whole backing store, not a GDScript loop over the live
@@ -214,21 +218,230 @@ func rebuild(pos_arrays: Array, counts: PackedInt32Array,
 			_item_mask[w] = m
 			_cursor[c] = w + 1
 
+## Fast-path rebuild when the grid indexes enemies only (zero tag shifts, zero
+## mask writes, zero non-enemy cell pollution). All `query_radius_into` calls
+## with `M_ENEMY` or `M_ALL` continue to work identically.
+func rebuild_enemies(pa: PackedVector2Array, n: int,
+		sk: PackedByteArray = PackedByteArray()) -> void:
+	_enemies_only = true
+	_cell_count.fill(0)
+	_touched_n = 0
+	var ox := _origin.x
+	var oy := _origin.y
+	var inv := _inv_cell
+	var span_x := float(_cols) * cell_size
+	var span_y := float(_rows) * cell_size
+	var cols := _cols
+	var last_col := _cols - 1
+	var last_row := _rows - 1
+	var has_skip := sk.size() >= n and n > 0
+	if has_skip:
+		for i in n:
+			if sk[i] != 0:
+				_item_cell[i] = -1
+				continue
+			var q := pa[i]
+			var rx := q.x - ox
+			var ry := q.y - oy
+			if rx < 0.0 or ry < 0.0 or rx >= span_x or ry >= span_y:
+				_item_cell[i] = -1
+				continue
+			var c := mini(int(ry * inv), last_row) * cols + mini(int(rx * inv), last_col)
+			_item_cell[i] = c
+			if _cell_count[c] == 0:
+				_touched[_touched_n] = c
+				_touched_n += 1
+			_cell_count[c] += 1
+	else:
+		for i in n:
+			var q := pa[i]
+			var rx := q.x - ox
+			var ry := q.y - oy
+			if rx < 0.0 or ry < 0.0 or rx >= span_x or ry >= span_y:
+				_item_cell[i] = -1
+				continue
+			var c := mini(int(ry * inv), last_row) * cols + mini(int(rx * inv), last_col)
+			_item_cell[i] = c
+			if _cell_count[c] == 0:
+				_touched[_touched_n] = c
+				_touched_n += 1
+			_cell_count[c] += 1
+	var acc := 0
+	for k in _touched_n:
+		var c := _touched[k]
+		_cell_start[c] = acc
+		_cursor[c] = acc
+		acc += _cell_count[c]
+	for i in n:
+		var c := _item_cell[i]
+		if c < 0:
+			continue
+		var w := _cursor[c]
+		_items[w] = i
+		_item_pos[w] = pa[i]
+		_cursor[c] = w + 1
+
+## Returns the first enemy index within `r` of `point` not equal to
+## `exclude_idx`, or -1 if none. Early-outs on the first hit without touching a
+## scratch buffer; exact same cell/slot scan order as `query_radius_into`.
+func query_first_enemy(point: Vector2, r: float, exclude_idx: int = -1) -> int:
+	var r2 := r * r
+	var inv := _inv_cell
+	var px := point.x
+	var py := point.y
+	var ox := _origin.x
+	var oy := _origin.y
+	var cx0 := clampi(int((px - r - ox) * inv), 0, _cols - 1)
+	var cx1 := clampi(int((px + r - ox) * inv), 0, _cols - 1)
+	var cy0 := clampi(int((py - r - oy) * inv), 0, _rows - 1)
+	var cy1 := clampi(int((py + r - oy) * inv), 0, _rows - 1)
+	var cols := _cols
+	var c_cnt := _cell_count
+	var c_st := _cell_start
+	var items := _items
+	var ipos := _item_pos
+	if _enemies_only:
+		for cy in range(cy0, cy1 + 1):
+			var row := cy * cols
+			for cx in range(cx0, cx1 + 1):
+				var c := row + cx
+				var cnt := c_cnt[c]
+				if cnt == 0:
+					continue
+				var st := c_st[c]
+				for k in range(st, st + cnt):
+					var j := items[k]
+					if j == exclude_idx:
+						continue
+					var qp := ipos[k]
+					var dx := qp.x - px
+					var dy := qp.y - py
+					if dx * dx + dy * dy <= r2:
+						return j
+	else:
+		var imask := _item_mask
+		for cy in range(cy0, cy1 + 1):
+			var row := cy * cols
+			for cx in range(cx0, cx1 + 1):
+				var c := row + cx
+				var cnt := c_cnt[c]
+				if cnt == 0:
+					continue
+				var st := c_st[c]
+				for k in range(st, st + cnt):
+					if (imask[k] & M_ENEMY) == 0:
+						continue
+					var j := items[k] & INDEX_MASK
+					if j == exclude_idx:
+						continue
+					var qp := ipos[k]
+					var dx := qp.x - px
+					var dy := qp.y - py
+					if dx * dx + dy * dy <= r2:
+						return j
+	return -1
+
+## Early-out existence test for any enemy within `r` of `point`.
+func has_enemy_in_radius(point: Vector2, r: float) -> bool:
+	return query_first_enemy(point, r, -1) >= 0
+
+## Computes the exact separation push vector against all enemies within `r` of
+## `point` (excluding `self_idx`) directly inside the cell walk — zero buffer
+## traffic and single distance calculation per neighbour.
+func separation_push(point: Vector2, r: float, self_idx: int) -> Vector2:
+	var r2 := r * r
+	var inv := _inv_cell
+	var px := point.x
+	var py := point.y
+	var ox := _origin.x
+	var oy := _origin.y
+	var cx0 := clampi(int((px - r - ox) * inv), 0, _cols - 1)
+	var cx1 := clampi(int((px + r - ox) * inv), 0, _cols - 1)
+	var cy0 := clampi(int((py - r - oy) * inv), 0, _rows - 1)
+	var cy1 := clampi(int((py + r - oy) * inv), 0, _rows - 1)
+	var cols := _cols
+	var c_cnt := _cell_count
+	var c_st := _cell_start
+	var items := _items
+	var ipos := _item_pos
+	var push := Vector2.ZERO
+	if _enemies_only:
+		for cy in range(cy0, cy1 + 1):
+			var row := cy * cols
+			for cx in range(cx0, cx1 + 1):
+				var c := row + cx
+				var cnt := c_cnt[c]
+				if cnt == 0:
+					continue
+				var st := c_st[c]
+				for k in range(st, st + cnt):
+					if items[k] == self_idx:
+						continue
+					var d := point - ipos[k]
+					var d2 := d.length_squared()
+					if d2 <= r2 and d2 > 0.000001:
+						var dl := d.length()
+						push += d / dl * (r - dl)
+	else:
+		var imask := _item_mask
+		for cy in range(cy0, cy1 + 1):
+			var row := cy * cols
+			for cx in range(cx0, cx1 + 1):
+				var c := row + cx
+				var cnt := c_cnt[c]
+				if cnt == 0:
+					continue
+				var st := c_st[c]
+				for k in range(st, st + cnt):
+					if (imask[k] & M_ENEMY) == 0:
+						continue
+					if (items[k] & INDEX_MASK) == self_idx:
+						continue
+					var d := point - ipos[k]
+					var d2 := d.length_squared()
+					if d2 <= r2 and d2 > 0.000001:
+						var dl := d.length()
+						push += d / dl * (r - dl)
+	return push
+
 ## Fills `buf` with tagged indices whose position is within `r` of `point`.
 ## Returns the TOTAL number found, which may exceed buf.size() — the caller
 ## detects overflow by comparing. Never truncates the search itself: a query
 ## that silently capped its results is the failure mode this grid exists to
 ## avoid.
 func query_radius_into(point: Vector2, r: float, buf: PackedInt32Array, mask: int = M_ALL) -> int:
+	if _enemies_only and (mask & M_ENEMY) == 0:
+		return 0
 	var cap := buf.size()
 	var r2 := r * r
-	var cx0 := clampi(int((point.x - r - _origin.x) / cell_size), 0, _cols - 1)
-	var cx1 := clampi(int((point.x + r - _origin.x) / cell_size), 0, _cols - 1)
-	var cy0 := clampi(int((point.y - r - _origin.y) / cell_size), 0, _rows - 1)
-	var cy1 := clampi(int((point.y + r - _origin.y) / cell_size), 0, _rows - 1)
+	var inv := _inv_cell
+	var px := point.x
+	var py := point.y
+	var ox := _origin.x
+	var oy := _origin.y
+	var cx0 := clampi(int((px - r - ox) * inv), 0, _cols - 1)
+	var cx1 := clampi(int((px + r - ox) * inv), 0, _cols - 1)
+	var cy0 := clampi(int((py - r - oy) * inv), 0, _rows - 1)
+	var cy1 := clampi(int((py + r - oy) * inv), 0, _rows - 1)
+	var cols := _cols
 	var found := 0
+	if _enemies_only:
+		for cy in range(cy0, cy1 + 1):
+			var row := cy * cols
+			for cx in range(cx0, cx1 + 1):
+				var c := row + cx
+				var cnt := _cell_count[c]
+				if cnt == 0:
+					continue
+				var st := _cell_start[c]
+				for k in range(st, st + cnt):
+					if _item_pos[k].distance_squared_to(point) <= r2:
+						if found < cap:
+							buf[found] = _items[k]
+						found += 1
+		return found
 	for cy in range(cy0, cy1 + 1):
-		var row := cy * _cols
+		var row := cy * cols
 		for cx in range(cx0, cx1 + 1):
 			var c := row + cx
 			var cnt := _cell_count[c]
