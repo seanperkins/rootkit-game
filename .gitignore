@@ -7,3 +7,4 @@ build/
 
 # Built manual — regenerate with tools/build_manual.py
 site/
+.DS_Store

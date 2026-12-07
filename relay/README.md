@@ -43,7 +43,7 @@ Use the probe's documented `--role host` / `--role client` mode across two
 real networks; loopback proves wiring, not consumer-NAT traversal.
 
 ```
-ssh -i ~/.ssh/digitalocean root@68.183.52.156 journalctl -u rootkit-relay -f
+ssh -i ~/.ssh/id_ecdsa root@68.183.52.156 journalctl -u rootkit-relay -f
 ```
 
 It logs `relay: listening on UDP 43211` and
