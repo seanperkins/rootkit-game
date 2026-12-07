@@ -14,6 +14,9 @@ const BusFxScript = preload("res://scripts/audio/bus_fx.gd")
 const FG := Color(0.55, 1.0, 0.72)
 ## How many still-locked modules the shop lists before summarising the rest.
 const UNLOCK_ROWS := 2
+## Pixels per second a held up/down scrolls the codex, which holds no focusable
+## rows for focus-following to walk.
+const CODEX_SCROLL_SPEED := 600.0
 
 const DIM := Color(0.32, 0.58, 0.45)
 const HOT := Color(1.0, 0.72, 0.35)
@@ -56,6 +59,19 @@ var _codex_overlay: Control
 var _codex_title: Label
 var _codex_list: VBoxContainer
 var _codex_back_btn: Button
+var _codex_scroll: ScrollContainer
+var _codex_hint: Label
+
+# ------------------------------------------------------------------ gamepad --
+var _hub_root: Control
+var _test_bench_btn: Button
+var _hint_label: Label
+## The DeviceKind the prompts on screen were written for.
+var _prompt_device := -1
+## page name -> the hub button that opens it, where back returns focus.
+var _page_buttons := {}
+## modal -> whatever held focus when it opened.
+var _return_focus := {}
 
 # ------------------------------------------------------------------- link ---
 #
@@ -94,6 +110,7 @@ var _update_status: Label
 var _update_now_btn: Button
 var _update_quit_btn: Button
 var _update_move_btn: Button
+var _update_later_btn: Button
 var _session: NetworkSession = null
 var _transport: Transport = null
 var _last_lobby_net_sig := ""
@@ -132,12 +149,15 @@ func _ready() -> void:
 
 	_build_hub()
 	_build_version_label()
+	_build_hint_label()
 	_build_shop_page()
 	_build_link_page()
 
 	add_child(_settings)
 	_build_codex_overlay()
 	_build_update_modal()
+	_wire_modals()
+	_refresh_prompts()
 
 	# Updater is the autoload, so it survives the menu -> run scene swap and
 	# can apply-on-quit from inside a run. The menu re-enters this scene every
@@ -197,6 +217,7 @@ func _build_hub() -> void:
 	var centre := CenterContainer.new()
 	centre.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(centre)
+	_hub_root = centre
 	_hub = VBoxContainer.new()
 	_hub.add_theme_constant_override("separation", 8)
 	centre.add_child(_hub)
@@ -239,20 +260,29 @@ func _build_hub() -> void:
 
 	var continue_btn := _menu_button("continue run")
 	continue_btn.disabled = true
+	# Permanently disabled, so a D-pad skips it rather than stopping on it.
+	continue_btn.focus_mode = Control.FOCUS_NONE
 	continue_btn.tooltip_text = "no saved run - mid-run checkpoints do not exist yet"
 	_hub.add_child(continue_btn)
 
 	var multi_btn := _menu_button("multiplayer")
 	multi_btn.pressed.connect(_open_page.bind("multiplayer"))
 	_hub.add_child(multi_btn)
+	_page_buttons["multiplayer"] = multi_btn
 
 	var shop_btn := _menu_button("upgrades")
 	shop_btn.pressed.connect(_open_page.bind("upgrades"))
 	_hub.add_child(shop_btn)
+	_page_buttons["upgrades"] = shop_btn
 
 	_codex_btn = _menu_button("CODEX (0/%d)" % RecipeTable.all().size())
 	_codex_btn.pressed.connect(_open_codex)
 	_hub.add_child(_codex_btn)
+
+	_test_bench_btn = _menu_button("TEST BENCH")
+	_test_bench_btn.tooltip_text = "solo sandbox: try builds against targets"
+	_test_bench_btn.pressed.connect(_start_test_bench)
+	_hub.add_child(_test_bench_btn)
 
 	var settings_btn := _menu_button("settings")
 	settings_btn.pressed.connect(_settings.open)
@@ -262,6 +292,9 @@ func _build_hub() -> void:
 	exit_btn.pressed.connect(_quit)
 	_hub.add_child(exit_btn)
 
+	_wire_rows([[_program_select], [_turbo_btn, _sec_btn], [_start_btn],
+		[multi_btn], [shop_btn], [_codex_btn], [_test_bench_btn], [settings_btn],
+		[exit_btn]])
 	_start_btn.grab_focus()
 
 ## Lower right on every menu view. A pending update lights the [update
@@ -281,6 +314,42 @@ func _build_version_label() -> void:
 func _refresh_version_tag() -> void:
 	_version_label.text = "v%s%s" % [_build_display(),
 		"  [update available]" if _update_available else ""]
+
+## Lower left: what accept and cancel are called on the device in hand. Built
+## before the pages so every opaque overlay covers it.
+func _build_hint_label() -> void:
+	_hint_label = _label("", 13, DIM)
+	_hint_label.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	_hint_label.offset_left = 20
+	_hint_label.offset_top = -42
+	_hint_label.offset_right = 420
+	_hint_label.offset_bottom = -12
+	add_child(_hint_label)
+
+func _refresh_prompts() -> void:
+	_prompt_device = InputPrompts.device()
+	var pairs := [[&"accept", "select"]]
+	if _page_open != "":
+		pairs.append([&"cancel", "back"])
+	_hint_label.text = InputPrompts.footer(pairs)
+	_codex_hint.text = "up/down  scroll   " + InputPrompts.hint(&"cancel", "back")
+
+## Rows of controls, top to bottom: left and right walk a row, up and down move
+## between rows and wrap. Explicit, because the engine's geometric search prefers
+## an 8px gap below to a 10px gap beside and strands buttons that share a row.
+## A hidden neighbour is skipped: the engine follows its same-side neighbour.
+func _wire_rows(rows: Array) -> void:
+	var n := rows.size()
+	for r in n:
+		var row: Array = rows[r]
+		var above: Array = rows[(r - 1 + n) % n]
+		var below: Array = rows[(r + 1) % n]
+		for i in row.size():
+			var c: Control = row[i]
+			c.focus_neighbor_left = c.get_path_to(row[maxi(i - 1, 0)])
+			c.focus_neighbor_right = c.get_path_to(row[mini(i + 1, row.size() - 1)])
+			c.focus_neighbor_top = c.get_path_to(above[mini(i, above.size() - 1)])
+			c.focus_neighbor_bottom = c.get_path_to(below[mini(i, below.size() - 1)])
 
 ## The shop: salvage, permanent upgrades, unlocks. No launch button — starting
 ## is the hub's job.
@@ -313,6 +382,7 @@ func _build_shop_page() -> void:
 	var scroll := ScrollContainer.new()
 	scroll.custom_minimum_size = Vector2(680, 240)
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.follow_focus = true
 	page.add_child(scroll)
 
 	var rows := VBoxContainer.new()
@@ -335,6 +405,13 @@ func _build_shop_page() -> void:
 		row.add_child(buy)
 		rows.add_child(row)
 		_rows.append({"id": b[0], "label": b[1], "name": name_l, "buy": buy})
+
+	# An unaffordable (disabled) row stays in the walk: the pad has to be able
+	# to scroll down and read it.
+	var chain: Array = [[back]]
+	for r in _rows:
+		chain.append([r["buy"]])
+	_wire_rows(chain)
 
 	page.add_child(_spacer(14))
 	page.add_child(_label("UNLOCKS  ::  earned in-run, banked on a clear", 13, DIM))
@@ -457,6 +534,10 @@ func _build_link_page() -> void:
 	_link_start_btn.pressed.connect(_start)
 	start_row.add_child(_link_start_btn)
 
+	_wire_rows([[back], [_name_edit], [_addr_edit],
+		[_host_btn, _host_lan_btn, _join_btn, _leave_btn], [_copy_btn],
+		[_link_turbo_btn, _link_sec_btn], [_link_start_btn]])
+
 func _build_codex_overlay() -> void:
 	_codex_overlay = Control.new()
 	_codex_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -491,9 +572,12 @@ func _build_codex_overlay() -> void:
 	scroll.custom_minimum_size = Vector2(960, 520)
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	panel.add_child(scroll)
+	_codex_scroll = scroll
 	_codex_list = VBoxContainer.new()
 	_codex_list.add_theme_constant_override("separation", 6)
 	scroll.add_child(_codex_list)
+	_codex_hint = _label("", 13, DIM)
+	panel.add_child(_codex_hint)
 
 func _open_codex() -> void:
 	_refresh_codex()
@@ -622,6 +706,59 @@ func _build_update_modal() -> void:
 	later.pressed.connect(func() -> void: _update_modal.visible = false)
 	_wire_button_sfx(later)
 	row.add_child(later)
+	_update_later_btn = later
+	_wire_rows([[_update_now_btn, _update_quit_btn, _update_move_btn, later]])
+
+## The three overlays, topmost first: draw order, and the order cancel peels.
+func _modals() -> Array[Control]:
+	return [_update_modal, _codex_overlay, _settings]
+
+func _top_modal() -> Control:
+	for m in _modals():
+		if m.visible:
+			return m
+	return null
+
+func _wire_modals() -> void:
+	for m in _modals():
+		m.visibility_changed.connect(_on_modal_visibility.bind(m))
+
+## A modal leaves the hub and pages in the tree underneath it, and a D-pad focus
+## search does not care what covers a button: switch focus off everywhere below
+## the top modal, then hand focus back where it came from when the modal closes.
+func _on_modal_visibility(modal: Control) -> void:
+	if modal.visible:
+		_return_focus[modal] = get_viewport().gui_get_focus_owner()
+	var top := _top_modal()
+	var layers: Array[Control] = [_hub_root, _pages["upgrades"],
+		_pages["multiplayer"]]
+	layers.append_array(_modals())
+	for layer in layers:
+		layer.focus_behavior_recursive = Control.FOCUS_BEHAVIOR_INHERITED \
+			if top == null or layer == top else Control.FOCUS_BEHAVIOR_DISABLED
+	var back_to: Variant = _return_focus.get(modal)
+	if not modal.visible and is_instance_valid(back_to) \
+			and (back_to as Control).is_visible_in_tree() \
+			and (top == null or top.is_ancestor_of(back_to)):
+		(back_to as Control).grab_focus()
+	else:
+		_default_focus()
+
+func _default_focus() -> void:
+	var top := _top_modal()
+	if top == null:
+		if _page_open != "":
+			_pages[_page_open].get_child(0).grab_focus()
+		else:
+			_start_btn.grab_focus()
+	elif top == _update_modal:
+		# "not now", never install: the modal arrives on its own, and a press
+		# already on its way must not restart the game.
+		_update_later_btn.grab_focus()
+	elif top == _codex_overlay:
+		_codex_back_btn.grab_focus()
+	else:
+		_settings.focus_default()
 
 ## Page switching: one page visible at a time, the hub otherwise. The back
 ## button is always each page's first child (see _build_shop_page /
@@ -634,13 +771,16 @@ func _open_page(name: String) -> void:
 	for p in _pages:
 		_pages[p].visible = (p == name)
 	_pages[name].get_child(0).grab_focus()
+	_refresh_prompts()
 
 func _back() -> void:
+	var from: Button = _page_buttons.get(_page_open, _start_btn)
 	_page_open = ""
 	for p in _pages:
 		_pages[p].visible = false
 	_hub.visible = true
-	_start_btn.grab_focus()
+	from.grab_focus()
+	_refresh_prompts()
 
 func _quit() -> void:
 	# A pending apply-on-quit update must run even when the exit is a menu
@@ -901,6 +1041,7 @@ func _leave() -> void:
 
 func _set_link_buttons(linked: bool) -> void:
 	_program_select.disabled = linked
+	_test_bench_btn.disabled = linked
 	_host_btn.disabled = linked
 	_host_lan_btn.disabled = linked
 	_join_btn.disabled = linked
@@ -945,7 +1086,16 @@ func _on_peer_left(id: int) -> void:
 		if never_admitted:
 			_link_status.text = "the host closed the link — it may be a different game version; check for updates"
 
-func _process(_dt: float) -> void:
+func _scroll_codex(dt: float) -> void:
+	if not _codex_overlay.visible or _update_modal.visible:
+		return
+	var axis := Input.get_axis("ui_up", "ui_down")
+	if axis != 0.0:
+		_codex_scroll.scroll_vertical += int(signf(axis)) \
+			* maxi(1, int(absf(axis) * CODEX_SCROLL_SPEED * dt))
+
+func _process(dt: float) -> void:
+	_scroll_codex(dt)
 	if _transport == null or _session == null:
 		return
 	# _leave() resets the status line, so the reason is written after it.
@@ -1203,18 +1353,7 @@ func _buy(id: StringName) -> void:
 ## to every peer and go; as client, nothing — the host starts.
 func _start() -> void:
 	if _transport == null or _session == null:
-		_stop_menu_music()
-		var solo := NetworkSession.create(_solo_descriptor(), 0, NetworkSession.Role.SOLO)
-		var run: Node2D = load("res://scenes/run.tscn").instantiate()
-		run.configure_session(solo)
-		var tree := get_tree()
-		tree.root.add_child(run)
-		var old := tree.current_scene
-		tree.current_scene = run
-		if old != null:
-			old.queue_free()
-		elif is_inside_tree():
-			queue_free()
+		_launch_solo(_solo_descriptor())
 		return
 	if _session.role != NetworkSession.Role.HOST:
 		return
@@ -1230,9 +1369,39 @@ func _start() -> void:
 	_transport.poll()
 	_launch_session()
 
+## A solo run whose descriptor says sandbox. The flag is added after
+## _solo_descriptor because validate_descriptor rebuilds from known keys only.
+## Refused while a link is open: the menu that owns the transport is about to be
+## freed.
+func _start_test_bench() -> Node2D:
+	if _transport != null:
+		return null
+	var desc := _solo_descriptor()
+	desc["sandbox"] = true
+	return _launch_solo(desc)
+
+func _launch_solo(desc: Dictionary) -> Node2D:
+	_stop_menu_music()
+	var solo := NetworkSession.create(desc, 0, NetworkSession.Role.SOLO)
+	var run: Node2D = load("res://scenes/run.tscn").instantiate()
+	run.configure_session(solo)
+	var tree := get_tree()
+	tree.root.add_child(run)
+	var old := tree.current_scene
+	tree.current_scene = run
+	if old != null:
+		old.queue_free()
+	elif is_inside_tree():
+		queue_free()
+	return run
+
 ## Native ui_accept owns focused-control activation on keyboard and gamepad.
 ## Synthetic pressed signals bypass OptionButton and popup behavior.
 func _input(e: InputEvent) -> void:
+	InputPrompts.observe(e,
+		Input.get_joy_name(e.device) if InputPrompts.is_joy_event(e) else "")
+	if InputPrompts.device() != _prompt_device:
+		_refresh_prompts()
 	if e.is_action_pressed("cancel"):
 		_dismiss_top()
 

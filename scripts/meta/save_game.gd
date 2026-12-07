@@ -32,6 +32,13 @@ const PREF_RANGES := {
 	"fullscreen": [0.0, 1.0],
 	"turbo": [0.0, 1.0],
 	"security_level": [0.0, float(SessionRules.MAX_SECURITY)],
+	# 0 = manual aim, 1 = auto-nearest.
+	"aim_mode": [0.0, 1.0],
+	"crt_intensity": [0.0, 1.0],
+	"flash_intensity": [0.0, 1.0],
+	# The floor keeps a teammate's shots visible: 0 would hide what they hit.
+	"ally_fx_opacity": [0.25, 1.0],
+	"show_radar": [0.0, 1.0],
 }
 
 ## STRING preferences, kept apart from the numeric table on purpose: a string
@@ -85,6 +92,7 @@ static func _default() -> Dictionary:
 		},
 		"unlocked": [],
 		"discovered_fusions": [],
+		"seen_tips": [],
 		"max_security": 0,
 		"kills": 0,
 		"flips": 0,
@@ -97,6 +105,11 @@ static func _default() -> Dictionary:
 			"fullscreen": 1.0,
 			"turbo": 0.0,
 			"security_level": 0.0,
+			"aim_mode": 0.0,
+			"crt_intensity": 1.0,
+			"flash_intensity": 1.0,
+			"ally_fx_opacity": 0.65,
+			"show_radar": 1.0,
 			"display_name": "",
 			"program": "operator",
 			"last_address": "127.0.0.1",
@@ -227,6 +240,16 @@ static func _sanitise(d: Dictionary) -> Dictionary:
 			if known_fusions.has(StringName(s_fid)) and not (s_fid in keep_fusions):
 				keep_fusions.append(s_fid)
 		out["discovered_fusions"] = keep_fusions
+	var st = d.get("seen_tips", [])
+	if typeof(st) == TYPE_ARRAY:
+		var keep_tips := []
+		for tid in st:
+			if typeof(tid) != TYPE_STRING:
+				continue
+			var s_tid := String(tid)
+			if MicroTips.has(StringName(s_tid)) and not (s_tid in keep_tips):
+				keep_tips.append(s_tid)
+		out["seen_tips"] = keep_tips
 	return out
 
 static func prefs() -> Dictionary:
@@ -471,6 +494,22 @@ static func record_fusion(fused_id: StringName) -> bool:
 
 static func discovered_fusions() -> Array:
 	return (load_state()["discovered_fusions"] as Array).duplicate()
+
+static func tip_seen(id: StringName) -> bool:
+	return String(id) in (load_state()["seen_tips"] as Array)
+
+## True only the first time a known tip is marked, so a caller can use the
+## return value as "show it now".
+static func mark_tip_seen(id: StringName) -> bool:
+	if not MicroTips.has(id) or tip_seen(id):
+		return false
+	(load_state()["seen_tips"] as Array).append(String(id))
+	save_state()
+	return true
+
+static func reset_tips() -> void:
+	(load_state()["seen_tips"] as Array).clear()
+	save_state()
 
 static func max_security() -> int:
 	return clampi(int(load_state().get("max_security", 0)), 0, SessionRules.MAX_SECURITY)
