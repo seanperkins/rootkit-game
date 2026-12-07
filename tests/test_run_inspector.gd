@@ -6,7 +6,7 @@ extends SceneTree
 ## aborts only the function it happens in, so an aborted case would otherwise
 ## print PASS.
 
-const EXPECTED_CHECKS := 115
+const EXPECTED_CHECKS := 118
 
 var failures := 0
 var checks := 0
@@ -311,6 +311,16 @@ func solo_effects_and_route() -> void:
 	_check("the shield is an active effect", party.contains("shield 24"), true)
 	_check("the route effect is listed", party.contains(RouteTable.NAMES[0]), true)
 	_check("with its synergy count", party.contains("crowd-control"), true)
+	# A fresh save has heap_spray, worm and on_flip locked: no card can bring
+	# them, so recipes wanting them are not on the panel.
+	r.loadouts[0] = _board([[&"chain", &"", &""]])
+	r._recompile(0)
+	panel.refresh()
+	var radar := _text(panel, "Radar")
+	_check("a reachable chain recipe is listed", radar.contains(T[&"botnet_expand"].display_name), true)
+	_check("a locked constituent hides its recipe", radar.contains(T[&"heap_spray"].display_name), false)
+	_check("while the helper still reports it",
+		_entry(RecipeTable.radar_entries(r.loadouts[0], []), &"arp_storm").is_empty(), false)
 	await _done(r, panel, "solo_effects_and_route")
 
 func coop_party_column() -> void:

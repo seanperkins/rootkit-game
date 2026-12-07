@@ -225,9 +225,24 @@ static func radar_hint(lo: Loadout, entry: Dictionary) -> String:
 		parts.append("blocked: keep one auto-firing row")
 	return "\n  ".join(parts)
 
+## Cards come only from the slot's unlocked set, so a recipe wanting a locked
+## module cannot be finished this run. Left out, as the recipe panel does, rather
+## than letting it crowd reachable ones past the row cap.
+func _reachable(s: int, entries: Array) -> Array:
+	var available := {}
+	for m in _run._unlocked[s]:
+		available[m.id] = true
+	var lo: Loadout = _run.loadouts[s]
+	return entries.filter(func(e: Dictionary) -> bool:
+		var r: RecipeTable.Recipe = e["recipe"]
+		for id in [r.vector_id, r.trigger_id, r.payload_id]:
+			if not available.has(id) and lo.holds(id) < 0:
+				return false
+		return true)
+
 func _radar_column(s: int) -> String:
 	var lo: Loadout = _run.loadouts[s]
-	var entries := RecipeTable.radar_entries(lo, SaveGame.discovered_fusions())
+	var entries := _reachable(s, RecipeTable.radar_entries(lo, SaveGame.discovered_fusions()))
 	var lines := [_paint("FUSION RADAR", HEAD)]
 	if entries.is_empty():
 		lines.append(_paint("no recipe started", MUTED))
