@@ -560,7 +560,12 @@ var user_paused := false:
 	set(value):
 		if user_paused != value and _session != null and _session.role == NetworkSession.Role.SOLO:
 			_clear_voice_edges()
+		# The settings panel lives inside the pause menu, so leaving it is when a
+		# changed comfort preference has to reach the live run.
+		var closing: bool = user_paused and not value
 		user_paused = value
+		if closing:
+			refresh_comfort_prefs()
 var pickup_radius: PackedFloat32Array
 ## Presentation state. Pure, and deliberately not part of any simulation step.
 var feel := Feel.new()
@@ -578,6 +583,33 @@ var _falling: Array = []
 ## is the shake-INDEPENDENT damage tell, which is what makes shake = 0 a
 ## supported setting rather than a way to lose information.
 var _vignette := 0.0
+## Comfort and aim preferences, read by refresh_comfort_prefs. Aim assist only
+## shapes the record this peer stages; the other two only shape what it draws.
+var _aim_mode_pref := 0.0
+var _flash_pref := 1.0
+var _ally_fx_pref := 0.65
+const AUTO_AIM_RANGE := 900.0
+## The Test Bench. Set by enter_sandbox; SOLO only, so it never needs to agree
+## with a peer. See SandboxController.
+var sandbox_mode := false
+var _sandbox: SandboxController = null
+## Diegetic player cues, all frame-aged in _present and only drawn from.
+var _hit_arcs: Array = []        # [world direction to the source, seconds left]
+var _skill_rings: Array = []     # [teammate slot, seconds left]
+var _skill_ready_pulse := 0.0
+var _skill_was_cooling := false
+const HIT_ARC_LIFE := 0.55
+const MAX_HIT_ARCS := 6
+const SKILL_RING_LIFE := 0.5
+const SKILL_READY_PULSE := 0.35
+## The canvas for what a swarm must never bury: hostile shots and the local
+## player's own markers. Above the entity pools, below the standing objects.
+var _clarity: Node2D
+const CLARITY_Z := 4
+## The camera at rest, and pulled back for the boss and the collapse.
+const ZOOM_NORMAL := 1.15
+const ZOOM_WIDE := ZOOM_NORMAL * 0.90
+const ZOOM_EASE := 3.0
 ## Longest unscaled delta the presentation half will honour. Unclamped, a first
 ## frame, a scene load or an OS suspend would expire every live effect in one
 ## step.
@@ -1397,6 +1429,11 @@ func _terminate() -> void:
 # not announced. These methods are driven by the tick when a transport is
 # attached and directly by the ending suite, which pumps messages by hand.
 
+## The one Security Level write. The Test Bench earns nothing.
+func _record_win() -> void:
+	if not sandbox_mode:
+		SaveGame.record_win_security(security_level)
+
 ## A terminal state was reached here: nobody LIVE, or the campaign won.
 func _terminal(outcome: int) -> void:
 	var es := _session
@@ -1407,7 +1444,7 @@ func _terminal(outcome: int) -> void:
 		es.ended = true
 		es.end_outcome = outcome
 		if outcome == NetworkSession.Outcome.WIN:
-			SaveGame.record_win_security(security_level)
+			_record_win()
 		emit_signal("run_ended", outcome == NetworkSession.Outcome.WIN,
 			salvage if outcome == NetworkSession.Outcome.WIN else 0)
 		return
@@ -1461,7 +1498,7 @@ func receive_end(_c: int, outcome: int) -> void:
 		emit_signal("run_ended", false, 0)
 		return
 	if outcome == NetworkSession.Outcome.WIN:
-		SaveGame.record_win_security(security_level)
+		_record_win()
 	emit_signal("run_ended", outcome == NetworkSession.Outcome.WIN,
 		salvage if outcome == NetworkSession.Outcome.WIN else 0)
 
@@ -1475,7 +1512,7 @@ func _confirm_end(outcome: int) -> void:
 	if _transport != null:
 		_transport.send_control(Protocol.Message.END, c, {"outcome": outcome, "hash": 0})
 	if outcome == NetworkSession.Outcome.WIN:
-		SaveGame.record_win_security(security_level)
+		_record_win()
 	emit_signal("run_ended", outcome == NetworkSession.Outcome.WIN,
 		salvage if outcome == NetworkSession.Outcome.WIN else 0)
 
@@ -1772,7 +1809,7 @@ func _ready() -> void:
 
 	_build_renderers()
 	_camera = Camera2D.new()
-	_camera.zoom = Vector2(1.15, 1.15)
+	_camera.zoom = Vector2(ZOOM_NORMAL, ZOOM_NORMAL)
 	add_child(_camera)
 	_camera.make_current()
 
@@ -1781,6 +1818,10 @@ func _ready() -> void:
 	var pr := SaveGame.prefs()
 	_shake_pref = float(pr.get("shake", 1.0))
 	_numbers_pref = float(pr.get("damage_numbers", 1.0)) > 0.5
+	refresh_comfort_prefs()
+	var asked = _session.descriptor.get("sandbox", false)
+	if sandbox_mode or (typeof(asked) == TYPE_BOOL and asked):
+		enter_sandbox()
 
 	# The node drains feel's event list. run.gd keeps no reference to it: the
 	# simulation appends strings and forgets, which is what keeps the tick
@@ -1804,6 +1845,37 @@ func _ready() -> void:
 
 	if external_drive:
 		set_physics_process(false)
+
+## Re-read the preferences the live run holds copies of.
+func refresh_comfort_prefs() -> void:
+	var pr: Dictionary = SaveGame.load_state()["prefs"]
+	_aim_mode_pref = _pref_number(pr, "aim_mode", 0.0, 0.0, 1.0)
+	_flash_pref = _pref_number(pr, "flash_intensity", 1.0, 0.0, 1.0)
+	_ally_fx_pref = _pref_number(pr, "ally_fx_opacity", 0.65, 0.25, 1.0)
+
+## A numeric preference that may be absent or hand-edited junk: total, finite
+## and clamped, whatever the save holds.
+static func _pref_number(prefs: Dictionary, key: String, fallback: float,
+		low: float, high: float) -> float:
+	var v = prefs.get(key, fallback)
+	if typeof(v) != TYPE_FLOAT and typeof(v) != TYPE_INT:
+		return fallback
+	var f := float(v)
+	return clampf(f, low, high) if is_finite(f) else fallback
+
+## Turn this run into the Test Bench: no campaign waves, no XP, nothing banked,
+## an empty arena. SOLO only — a peer that stopped spawning on its own would
+## desync the party — so a networked run refuses and returns false.
+func enter_sandbox() -> bool:
+	if _session == null or _session.role != NetworkSession.Role.SOLO:
+		sandbox_mode = false
+		return false
+	sandbox_mode = true
+	if _sandbox == null:
+		_sandbox = SandboxController.new()
+	if enemies != null:
+		_sandbox.clear_arena(self)
+	return true
 
 ## An exported build must refuse invalid geometry too: assert is stripped there.
 func _refuse_generation(message: String) -> void:
@@ -1877,7 +1949,6 @@ func _derive_roster() -> void:
 	turbo_mode = bool(_session.descriptor.get("turbo", false))
 	security_level = clampi(int(_session.descriptor.get("security_level", 0)), 0, SessionRules.MAX_SECURITY)
 	director.rate_mult = _compute_rate_mult()
-	var table := ModuleTable.by_id()
 	for row in _session.descriptor.get("roster", []):
 		var s: int = int(row["slot"])
 		var counters: Dictionary = row["counters"]
@@ -1885,26 +1956,32 @@ func _derive_roster() -> void:
 		player_pos[s] = terrain.spawner_pos(0, s)
 		player_prev_pos[s] = player_pos[s]
 		player_render_pos[s] = player_pos[s]
-		var lo := Loadout.new()
 		var program := ProgramTable.clean(row.get("program", "operator"))
-		_program[s] = program
-		lo.start(table[ProgramTable.VECTORS[ProgramTable.index(program)]])
-		if program == "virus":
-			lo.exploits[0].place(table[&"corrupt"])
-		lo.mult = PlayerStats.mults(SaveGame.multipliers_from(counters))
-		if program == "virus":
-			lo.mult[&"attack"] *= 0.80
-		loadouts[s] = lo
-		_sheet[s] = PlayerStats.sheet(SaveGame.player_sheet_from(counters))
-		ProgramTable.apply_sheet(_sheet[s], program)
-		player_health[s] = _sheet[s][&"integrity"]
-		pickup_radius[s] = _sheet[s][&"pickup_radius"]
+		_apply_program(s, program, counters)
 		_unlocked[s] = SaveGame.unlocked_modules_from(counters)
 		var buffs: Dictionary = counters.get("buffs", {})
 		offers.init_slot_charges(s, int(buffs.get("draft_control", 0)))
 		if program == "operator":
 			offers.rerolls_left[s] += 1
 	alive = _any_live()
+
+## One slot's Program as a new run builds it: starter board, sheet and a full
+## pool. Shared by the roster derivation and the Test Bench's program switch.
+func _apply_program(s: int, program: String, counters: Dictionary) -> void:
+	var table := ModuleTable.by_id()
+	var lo := Loadout.new()
+	_program[s] = program
+	lo.start(table[ProgramTable.VECTORS[ProgramTable.index(program)]])
+	if program == "virus":
+		lo.exploits[0].place(table[&"corrupt"])
+	lo.mult = PlayerStats.mults(SaveGame.multipliers_from(counters))
+	if program == "virus":
+		lo.mult[&"attack"] *= 0.80
+	loadouts[s] = lo
+	_sheet[s] = PlayerStats.sheet(SaveGame.player_sheet_from(counters))
+	ProgramTable.apply_sheet(_sheet[s], program)
+	player_health[s] = _sheet[s][&"integrity"]
+	pickup_radius[s] = _sheet[s][&"pickup_radius"]
 
 func _any_live() -> bool:
 	for s in SessionRules.MAX_PLAYERS:
@@ -2317,6 +2394,10 @@ func _step_world() -> void:
 	_step6_detect(sdt)
 	_step6b_hostiles(sdt)
 	_steps78_drain()
+	# Before the recycle, which would free a dummy the drain marked.
+	if sandbox_mode and _sandbox != null:
+		_sandbox.step_dummies(self)
+		_sandbox.step_tick()
 	_step9_recycle()
 	_step9c_reapproach()
 	_step9b_splits()
@@ -2340,6 +2421,13 @@ func _present(_dt: float) -> void:
 	feel.step(udt)
 	_age_fx(udt)
 	_vignette = maxf(0.0, _vignette - udt * 2.5)
+	_present_player_cues(udt)
+	# Pull back for the boss and the collapse, ease home on the next subnet.
+	if _camera != null:
+		var wide := phase == Phase.CLEARED or director.boss_spawned
+		var zoom := lerpf(_camera.zoom.x, ZOOM_WIDE if wide else ZOOM_NORMAL,
+			minf(1.0, udt * ZOOM_EASE))
+		_camera.zoom = Vector2(zoom, zoom)
 	var fi := 0
 	while fi < _falling.size():
 		_falling[fi][1] += udt
@@ -2354,6 +2442,23 @@ func _present(_dt: float) -> void:
 	# The camera and queue_redraw live in _process now, at display rate. What
 	# stays here is the SHAKE MAGNITUDE, aged on the unscaled clock — the offset
 	# it produces is composed into the camera per drawn frame.
+
+## Age the diegetic player cues. Reads the simulation, writes none of it.
+func _present_player_cues(udt: float) -> void:
+	var live := slot_state[local_slot] == SlotState.LIVE
+	var cooling := live and _skill_cd[local_slot] > 0.0
+	_skill_ready_pulse = maxf(0.0, _skill_ready_pulse - udt)
+	if _skill_was_cooling and live and not cooling:
+		_skill_ready_pulse = SKILL_READY_PULSE
+	_skill_was_cooling = cooling
+	for k in range(_hit_arcs.size() - 1, -1, -1):
+		_hit_arcs[k][1] -= udt
+		if _hit_arcs[k][1] <= 0.0:
+			_hit_arcs.remove_at(k)
+	for k in range(_skill_rings.size() - 1, -1, -1):
+		_skill_rings[k][1] -= udt
+		if _skill_rings[k][1] <= 0.0:
+			_skill_rings.remove_at(k)
 
 ## Everything the simulation does not own, at display rate rather than 60 Hz.
 ##
@@ -2382,6 +2487,7 @@ func _process(_dt: float) -> void:
 		+ feel.shake_offset() * _shake_pref
 	_update_renderers()
 	queue_redraw()
+	_clarity.queue_redraw()
 
 ## The ONLY place run.gd reads the device. test_input asserts that
 ## structurally: a second Input.* call anywhere in the simulation would be a
@@ -2416,6 +2522,8 @@ func _poll_local_input() -> void:
 			var to_cursor := from_iso(_mouse_iso - to_iso(player_render_pos[local_slot]))
 			if to_cursor.length_squared() > 1.0:
 				aim = to_cursor.normalized()
+		elif _aim_mode_pref >= 0.5:
+			aim = _auto_aim_dir()
 	if input_override != null:
 		move = (input_override as Vector2).normalized()
 	else:
@@ -2481,6 +2589,24 @@ func _poll_local_input() -> void:
 		# the host's own relay staging — exactly once, the tick it was made.
 		if _transport != null:
 			_transport.send_input(t, move, c.x, c.y, c.z, aim, flags)
+
+## Aim assist: a unit vector at the nearest targetable enemy in range, or zero.
+## Above the world guard, so it scans the packed pool — the grid still holds the
+## indices from before last tick's recycle. The result reaches the simulation
+## only as this peer's staged record, like any other aim.
+func _auto_aim_dir() -> Vector2:
+	var origin := player_pos[local_slot]
+	var best := AUTO_AIM_RANGE * AUTO_AIM_RANGE
+	var found := Vector2.ZERO
+	for i in enemies.count:
+		if enemies.state[i] != Population.ALIVE or _submerged[i] != 0 \
+				or _arriving[i] > 0.0 or _boss_shielded(i):
+			continue
+		var d := origin.distance_squared_to(enemies.pos[i])
+		if d <= best and d > 1.0:
+			best = d
+			found = enemies.pos[i] - origin
+	return found.normalized()
 
 ## Keep the ring's roster masks in step with slot_state, so a slot marked DEAD
 ## or ABSENT by the simulation stops being waited on the same tick.
@@ -2568,6 +2694,8 @@ func _spawn_at(p: Vector2) -> Vector2:
 	return terrain.nearest_open(p.clamp(a.position, a.end))
 
 func _step1_spawn(dt: float) -> void:
+	if sandbox_mode:
+		return
 	# The spawn ring cycles through the LIVE party, so a spread party is pressed
 	# from every side rather than only around slot zero.
 	var ring_slot := _next_live_cycle()
@@ -3332,6 +3460,8 @@ func _activate_skill(s: int) -> void:
 	_skill_cd[s] = ProgramTable.skill_cooldown(prog)
 	var at := player_pos[s]
 	var gid := _gid(s, 0)
+	if s != local_slot:
+		_skill_rings.append([s, SKILL_RING_LIFE])
 	match prog:
 		"operator":
 			_skill_active[s] = 2.5
@@ -4091,9 +4221,11 @@ func _step6_detect(dt: float) -> void:
 		var lp := player_pos[s]
 		if player_iframe[s] <= 0.0:
 			var hit_e := grid.query_first_enemy(lp, PLAYER_RADIUS + ENEMY_RADIUS, -1)
-			if hit_e >= 0:
+			if hit_e >= 0 and not (sandbox_mode and _sandbox != null
+					and _sandbox.is_dummy(enemies.generation[hit_e])):
 				var t = enemy_types[enemies.type_index[hit_e]]
-				_damage_player(s, t.contact_damage * SessionRules.security_dmg_mult(security_level))
+				_damage_player(s, t.contact_damage * SessionRules.security_dmg_mult(security_level),
+					enemies.pos[hit_e])
 		var pr := pickup_radius[s]
 		if lp.x - pr < p_min_x: p_min_x = lp.x - pr
 		if lp.x + pr > p_max_x: p_max_x = lp.x + pr
@@ -4129,7 +4261,15 @@ func _step6_detect(dt: float) -> void:
 						shards.state[sj] = Population.DEAD
 						_gain_xp(maxi(1, roundi(shards.integrity[sj])), s)
 
-func _damage_player(slot: int, amount: float) -> void:
+## `from` is where the hit came from, for the local player's direction arc:
+## presentation only, and INF when a source has no place.
+func _damage_player(slot: int, amount: float, from: Vector2 = Vector2.INF) -> void:
+	if slot == local_slot and from != Vector2.INF:
+		var toward := from - player_pos[slot]
+		if toward.length_squared() > 0.01:
+			_hit_arcs.append([toward.normalized(), HIT_ARC_LIFE])
+			if _hit_arcs.size() > MAX_HIT_ARCS:
+				_hit_arcs.remove_at(0)
 	# Triggers BEFORE the subtraction, so an on_damage_taken ward is up for the
 	# hit that summoned it rather than the next one. ON_DAMAGE_TAKEN fires per
 	# damage instance this player actually takes — not from a loop over
@@ -4173,7 +4313,7 @@ func _damage_player(slot: int, amount: float) -> void:
 	if slot == local_slot:
 		feel.add_trauma(0.25 + 0.5 * clampf(amount / maxf(cap, 1.0), 0.0, 1.0))
 		feel.emit("hurt")
-		_vignette = 1.0
+		_vignette = _flash_pref
 	player_iframe[slot] = IFRAMES
 	if _low_armed[slot] != 0 and player_health[slot] < cap * LOW_INTEGRITY_FRACTION:
 		_low_armed[slot] = 0
@@ -4433,7 +4573,8 @@ func _pulse(i: int, dt: float) -> void:
 	for s in SessionRules.MAX_PLAYERS:
 		if slot_state[s] == SlotState.LIVE \
 				and terrain.has_line_of_sight(enemies.pos[i], player_pos[s]):
-			_damage_player(s, PULSE_DAMAGE * SessionRules.security_dmg_mult(security_level))
+			_damage_player(s, PULSE_DAMAGE * SessionRules.security_dmg_mult(security_level),
+				enemies.pos[i])
 
 ## Holds its distance and shoots, leading the player.
 func _ranged(i: int, sp: float, to_player: Vector2, dt: float) -> Vector2:
@@ -4477,7 +4618,9 @@ func _step6b_hostiles(dt: float) -> void:
 					continue
 				if hostiles.pos[i].distance_to(player_pos[s]) \
 						< HOSTILE_RADIUS + PLAYER_RADIUS:
-					_damage_player(s, HOSTILE_DAMAGE * SessionRules.security_dmg_mult(security_level))
+					# From a point back along the shot: it is on the player now.
+					_damage_player(s, HOSTILE_DAMAGE * SessionRules.security_dmg_mult(security_level),
+						player_pos[s] - hostiles.vel[i])
 					gone = true
 					break
 		if gone:
@@ -4786,7 +4929,8 @@ func _on_death(i: int) -> void:
 			maxf(_spawn_hp[i] * 0.5, 8.0)])
 	if enemies.type_index[i] == _courier_index and _rewarded[i] == 0:
 		_rewarded[i] = 1
-		caches.spawn_chest(enemies.pos[i], subnet)
+		if not sandbox_mode:
+			caches.spawn_chest(enemies.pos[i], subnet)
 		salvage += 150 * subnet
 		_fx.append([FxKind.BLAST, enemies.pos[i], Vector2.RIGHT, 100.0, FX_LIFE * 2.0, Color(2.0, 1.65, 0.35)])
 		feel.emit("courier_kill")
@@ -4797,9 +4941,11 @@ func _on_death(i: int) -> void:
 		# engaging a real decision, and hands a struggling build the thing it
 		# actually needs, which is more build.
 		_rewarded[i] = 1
-		caches.spawn_chest(enemies.pos[i], subnet)
 		salvage += MINIBOSS_SALVAGE
-		pending_levels += 1
+		# A chest and a level both rewrite the board; the Test Bench gets neither.
+		if not sandbox_mode:
+			caches.spawn_chest(enemies.pos[i], subnet)
+			pending_levels += 1
 		# Before _offer_cards, which sets `paused` — the release lives above the
 		# guard now, so this survives either way, but the ordering keeps the
 		# emphasis on the kill rather than on the card screen opening.
@@ -4911,7 +5057,7 @@ func _drop_shards(i: int) -> void:
 func _step9c_reapproach() -> void:
 	# FIGHTING only. Nothing is spawning during the collapse, and teleporting
 	# the leftovers around a player walking to the gate would be nonsense.
-	if phase != Phase.FIGHTING:
+	if phase != Phase.FIGHTING or sandbox_mode:
 		return
 	var moved := 0
 	for i in enemies.count:
@@ -5066,7 +5212,7 @@ func spendable_salvage() -> int:
 ## write to disk.
 func _bank_slot(slot: int, with_salvage: bool) -> void:
 	var b: Dictionary = _banked[slot]
-	if slot == local_slot:
+	if slot == local_slot and not sandbox_mode:
 		var ds := maxi(0, salvage - int(b[&"salvage"])) if with_salvage else 0
 		var banked_ds := roundi(float(ds) * SessionRules.security_salvage_mult(security_level))
 		SaveGame.bank(banked_ds, kills[slot] - int(b[&"kills"]),
@@ -5158,6 +5304,9 @@ func _step2d_collapse(dt: float) -> void:
 ## block where it stands. Naming them here would read as a despawn-on-pause rule
 ## that never fires.
 func _step2e_blocks(dt: float) -> void:
+	# A block pays out offers, which would edit the build under test.
+	if sandbox_mode:
+		return
 	# A live block is HELD by the nearest LIVE slot; a block about to spawn is
 	# placed around the next slot in the cycle without advancing the cursor on
 	# non-spawning ticks (which would otherwise break 2P/4P parity).
@@ -5399,6 +5548,10 @@ static func _xp_for(lvl: int) -> int:
 	return int(round(float(5 + 3 * (supported - 1)) * XP_SLOWDOWN)) + (late * late + 1) / 2
 
 func _gain_xp(n: int, collector: int = -1) -> void:
+	# No levels in the Test Bench: a draft would edit the build under test.
+	if sandbox_mode:
+		feel.emit("pickup")
+		return
 	var scale: int = XP_SCALE
 	if collector >= 0 and collector < _sheet.size():
 		scale += roundi((float(_sheet[collector].get(&"xp_gain", 1.0)) - 1.0) * float(XP_SCALE))
@@ -5655,7 +5808,7 @@ func _apply_choice(slot: int, card: int, target: int, offer: int) -> void:
 				return
 			var fused_mod: Module = _recipes[ri].fused
 			lo.fuse(ex_i, fused_mod)
-			if slot == local_slot:
+			if slot == local_slot and not sandbox_mode:
 				SaveGame.record_fusion(fused_mod.id)
 			_recompile(slot)
 			hitstop_ticks = maxi(hitstop_ticks, SessionRules.HITSTOP_TICKS)
@@ -6073,6 +6226,12 @@ func _build_environment() -> void:
 	teleporter.set("target", self)
 	add_child(teleporter)
 
+	_clarity = Node2D.new()
+	_clarity.name = "Clarity"
+	_clarity.z_index = CLARITY_Z
+	add_child(_clarity)
+	_clarity.draw.connect(_draw_clarity)
+
 	# Above every entity pool: walls, rails and gate posts are things you walk
 	# BEHIND, and sharing this node's canvas drew them under the swarm.
 	var props := Node2D.new()
@@ -6110,6 +6269,7 @@ func _update_renderers() -> void:
 	const ISO_Y := ISO_K * 0.5
 	const CORR_COL := Color(1.5, 0.25, 1.5)
 	const FLASH_COL := Color(2.4, 2.4, 2.4)
+	const FROST_COL := Color(0.55, 1.75, 2.3)
 	const PROJ_COL_DEFAULT := Color(1.1, 1.7, 1.4)
 	const PROJ_COL_ORBIT := Color(0.7, 2.0, 1.5)
 	const SHARD_COL_0 := Color(0.45, 1.5, 0.95)
@@ -6141,6 +6301,8 @@ func _update_renderers() -> void:
 	var esub := _submerged
 	var earr := _arriving
 	var eflash := _hit_flash
+	var eslow := _slow_left
+	var flash_mix := 0.75 * _flash_pref
 	var eshp := _spawn_hp
 	var brow := _boss_row
 	var fb_idx := _fork_bomb_index
@@ -6177,9 +6339,12 @@ func _update_renderers() -> void:
 			var frac: float = clampf(corr / maxf(thr[ti], 0.001), 0.0, 1.0)
 			var shade := 1.15 * (0.82 - 0.07 * mini(wseg[i], 4)) if is_worm_seg else 1.15
 			col = ecol[ti].lerp(CORR_COL, frac) * shade if frac > 0.0 else ecol[ti] * shade
+		# Frost marks a target whose kill will SHATTER.
+		if eslow[i] > 0.0:
+			col = col.lerp(FROST_COL, 0.45)
 		var fl := eflash[i]
 		if fl > 0.0:
-			col = col.lerp(FLASH_COL, fl * 0.75)
+			col = col.lerp(FLASH_COL, fl * flash_mix)
 		mm.set_instance_color(n, col)
 		var heading: Vector2 = evel[i]
 		if ebeh[ti] == ch_beh and _ai_phase[i] == CH_DASH:
@@ -6200,6 +6365,10 @@ func _update_renderers() -> void:
 	var pvel := projectiles.vel
 	var pmine := _mine_left
 	var porbit := _orbit_left
+	var powner := _proj_owner
+	var dim_allies := _players > 1
+	var ally_alpha := _ally_fx_pref
+	var own_slot := local_slot
 	for i in pcnt:
 		var projectile_scale := 1.0
 		var glyph := 14.0
@@ -6221,6 +6390,8 @@ func _update_renderers() -> void:
 		mm.set_instance_transform_2d(i, Transform2D(Vector2(projectile_scale, 0.0), Vector2(0.0, projectile_scale),
 			Vector2((p.x - p.y) * ISO_K, (p.x + p.y) * ISO_Y)))
 		mm.set_instance_custom_data(i, Color(glyph, angle, float(i % 13) * INV13, 0.0))
+		if dim_allies and powner[i] >= 0 and powner[i] / GID_STRIDE != own_slot:
+			col.a *= ally_alpha
 		mm.set_instance_color(i, col)
 
 	mm = _mm_shard.multimesh
@@ -6333,7 +6504,10 @@ func _visible_world_rect() -> Rect2:
 	# 2.4x loose under a sheared one, and everything it feeds — the backdrop
 	# lattice, the props walk and the voided-ground runs — draws every extra
 	# unit of it. Presentation only; all three callers are _draw.
-	var vp := get_viewport_rect().size * 0.6
+	# Scaled against the resting zoom, so a pulled-back camera widens the cull.
+	var zoom := _camera.zoom if _camera != null else Vector2(ZOOM_NORMAL, ZOOM_NORMAL)
+	var vp := get_viewport_rect().size * 0.6 * ZOOM_NORMAL \
+		/ Vector2(maxf(zoom.x, 0.1), maxf(zoom.y, 0.1))
 	var w0 := from_iso(Vector2(vp.x, vp.y))
 	var w1 := from_iso(Vector2(vp.x, -vp.y))
 	var half := Vector2(maxf(absf(w0.x), absf(w1.x)), maxf(absf(w0.y), absf(w1.y)))
@@ -6506,19 +6680,10 @@ func _draw() -> void:
 		var pts := PackedVector2Array()
 		for k in 7:
 			pts.append(to_iso(centre + arm.rotated(-0.09 * float(k))))
-		draw_polyline(pts, Color(0.5, 1.6, 1.2, 0.35), 1.5)
-
-	# Hostile fire: a red diamond and short directional tail. The bright
-	# center remains legible when its halo crosses a dense group of enemies.
-	for i in hostiles.count:
-		var hpos := to_iso(_rp(hostiles, i))
-		draw_circle(hpos, 7.0, Color(1.8, 0.45, 0.45, 0.22))
-		var tail := to_iso(hostiles.vel[i]).normalized() * 12.0
-		draw_line(hpos - tail, hpos, Color(1.9, 0.35, 0.3, 0.65), 2.0, true)
-		draw_colored_polygon(PackedVector2Array([hpos + Vector2(0, -4.5),
-			hpos + Vector2(4.5, 0), hpos + Vector2(0, 4.5), hpos + Vector2(-4.5, 0)]),
-			Color(2.0, 0.45, 0.4))
-		draw_circle(hpos, 1.5, Color(2.2, 1.5, 1.3))
+		var trail_a := 0.35
+		if _players > 1 and owner_slot != local_slot:
+			trail_a *= _ally_fx_pref
+		draw_polyline(pts, Color(0.5, 1.6, 1.2, trail_a), 1.5)
 
 	# Telegraphs. A charger winding up and an ambusher surfacing are both about
 	# to do something sudden, and both are only fair if you can see them coming.
@@ -6674,6 +6839,7 @@ func _draw() -> void:
 						Color(c.r, c.g, c.b, f * 0.6), 1.0)
 
 	_draw_boss_objectives()
+	_draw_telegraphs(view)
 	_draw_caches(view, 0.75 + 0.25 * sin(Time.get_ticks_msec() * 0.006))
 
 	# Arrivals. Two phases: rings converging on the destination while glyph
@@ -6780,6 +6946,119 @@ func _draw() -> void:
 			var width := pf.get_string_size(tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 12).x
 			draw_string(pf, to_iso(player_render_pos[ps]) + Vector2(-width * 0.5, -27.0),
 				tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(c.r, c.g, c.b, opacity))
+
+## A ground arc as projected points, from `a0` sweeping `sweep` radians.
+func _arc_points(centre: Vector2, radius: float, a0: float, sweep: float,
+		segments: int) -> PackedVector2Array:
+	var pts := PackedVector2Array()
+	for k in segments + 1:
+		pts.append(to_iso(centre
+			+ DetMath.unit(a0 + sweep * float(k) / float(segments)) * radius))
+	return pts
+
+## World-space warnings and objective progress, culled to the view.
+func _draw_telegraphs(view: Rect2) -> void:
+	var near := view.grow(320.0)
+	var march := fmod(float(Time.get_ticks_msec()) * 0.06, 22.0)
+	var charger := EnemyTable.Behaviour.CHARGER
+	for i in enemies.count:
+		var ti := enemies.type_index[i]
+		if _arriving[i] > 0.0 or _submerged[i] != 0 or not near.has_point(enemies.pos[i]):
+			continue
+		if _enemy_behaviour[ti] == charger and _ai_phase[i] == CH_WINDUP:
+			# The lane the dash will take, as far as it will carry. A charger
+			# locks its heading as it commits, so until then it follows its target.
+			var origin := _rp(enemies, i)
+			var target := _enemy_target[i]
+			var toward := player_render_pos[target] - origin if target >= 0 else _ai_aim[i]
+			if toward.length_squared() < 0.01:
+				continue
+			var forward := toward.normalized()
+			var reach := _enemy_speed[ti] * CHARGE_SPEED * CHARGE_DASH
+			var tell := clampf(1.0 - _ai_timer[i] / CHARGE_WINDUP, 0.0, 1.0)
+			var at := 18.0 + march
+			while at < reach:
+				draw_line(to_iso(origin + forward * at),
+					to_iso(origin + forward * minf(at + 12.0, reach)),
+					Color(2.2, 0.3, 0.25, 0.35 + 0.55 * tell), 1.5 + tell, true)
+				at += 22.0
+		elif enemy_types[ti].id == &"kernel_panic" \
+				and _ai_aim[i].x > 0.0 and _ai_aim[i].x <= 1.0:
+			# Growing outward as the pulse nears. A warning, not a range: the
+			# pulse reaches everything with line of sight.
+			var charge := 1.0 - _ai_aim[i].x
+			draw_polyline(_arc_points(_rp(enemies, i), 28.0 + 100.0 * charge, 0.0, TAU, 36),
+				Color(2.2, 0.35, 0.3, 0.35 + 0.55 * charge), 1.5 + 2.0 * charge, true)
+	for entry in _skill_rings:
+		var s: int = entry[0]
+		var left: float = entry[1] / SKILL_RING_LIFE
+		draw_polyline(_arc_points(player_render_pos[s], 20.0 + 80.0 * (1.0 - left), 0.0, TAU, 32),
+			Color(slot_hue(s), left), 1.0 + 2.5 * left, true)
+	if phase != Phase.FIGHTING:
+		return
+	if subnet == 1 and director.boss_spawned:
+		for k in terrain.spire_points.size():
+			if _spire_captured[k] == 0:
+				_draw_pad_progress(near, terrain.spire_points[k], SENTINEL_CAPTURE_RADIUS,
+					_spire_progress[k] / SENTINEL_CAPTURE_TIME, Color(0.45, 1.6, 2.1))
+	if ops_state == 1 and not director.boss_spawned:
+		_draw_pad_progress(near, ops_pos, OPS_RADIUS, ops_progress / 12.0,
+			Color(0.45, 1.9, 1.9))
+
+func _draw_pad_progress(view: Rect2, at: Vector2, radius: float, done: float,
+		colour: Color) -> void:
+	var f := clampf(done, 0.0, 1.0)
+	if f <= 0.0 or not view.has_point(at):
+		return
+	draw_polyline(_arc_points(at, radius + 7.0, -PI * 0.5, TAU * f,
+		maxi(2, int(48.0 * f))), colour, 4.0, true)
+
+## The clarity canvas: nothing the swarm walks over may hide these.
+func _draw_clarity() -> void:
+	var view := _visible_world_rect().grow(48.0)
+	# Hostile fire: a red and white ring round a hot core, with a tail pointing
+	# back along its flight.
+	for i in hostiles.count:
+		var world := _rp(hostiles, i)
+		if not view.has_point(world):
+			continue
+		var hpos := to_iso(world)
+		var tail := to_iso(hostiles.vel[i]).normalized()
+		_clarity.draw_line(hpos - tail * 20.0, hpos - tail * 8.0,
+			Color(1.9, 0.3, 0.25, 0.35), 2.0, true)
+		_clarity.draw_line(hpos - tail * 13.0, hpos, Color(2.0, 0.35, 0.3, 0.8), 3.0, true)
+		_clarity.draw_circle(hpos, 6.5, Color(0.12, 0.0, 0.02, 0.8))
+		_clarity.draw_arc(hpos, 8.0, 0.0, TAU, 14, Color(2.3, 0.25, 0.2), 2.0, true)
+		_clarity.draw_arc(hpos, 5.5, 0.0, TAU, 12, Color(2.3, 2.2, 2.1), 1.2, true)
+		_clarity.draw_circle(hpos, 2.0, Color(2.2, 1.5, 1.3))
+	if slot_state[local_slot] != SlotState.LIVE or transfer_ticks > 0:
+		return
+	var at := player_render_pos[local_slot]
+	var hue := slot_hue(local_slot)
+	# The hitbox, true to size, and a chevron where the weapons point.
+	_clarity.draw_polyline(_arc_points(at, PLAYER_RADIUS, 0.0, TAU, 24),
+		Color(hue, 0.55), 1.0, true)
+	var facing := player_facing[local_slot]
+	var side := Vector2(-facing.y, facing.x)
+	_clarity.draw_polyline(PackedVector2Array([to_iso(at + facing * 27.0 + side * 6.0),
+		to_iso(at + facing * 34.0), to_iso(at + facing * 27.0 - side * 6.0)]),
+		Color(hue, 0.8), 1.5, true)
+	# Skill: the arc refills clockwise, then one bright ring says it is ready.
+	var cd := _skill_cd[local_slot]
+	if cd > 0.0:
+		var filled := clampf(1.0 - cd / maxf(skill_cd_max(local_slot), 0.001), 0.0, 1.0)
+		_clarity.draw_polyline(_arc_points(at, 21.0, -PI * 0.5, TAU * filled,
+			maxi(2, int(32.0 * filled))), Color(0.5, 1.5, 1.9, 0.6), 2.0, true)
+	if _skill_ready_pulse > 0.0:
+		var p := _skill_ready_pulse / SKILL_READY_PULSE
+		_clarity.draw_polyline(_arc_points(at, 21.0 + 18.0 * (1.0 - p), 0.0, TAU, 32),
+			Color(1.6, 2.3, 2.3, p), 1.0 + 2.5 * p, true)
+	# Where the recent hits came from.
+	for entry in _hit_arcs:
+		var left: float = entry[1] / HIT_ARC_LIFE
+		_clarity.draw_polyline(
+			_arc_points(at, 40.0, DetMath.angle(entry[0]) - 0.45, 0.9, 10),
+			Color(2.3, 0.4, 0.3, left), 2.0 + 3.0 * left, true)
 
 ## Drawing only; local hull coordinates are forward/side in world space.
 func _craft_polygon(at: Vector2, facing: Vector2, shape: PackedVector2Array,
@@ -7082,6 +7361,15 @@ func _build_manifest() -> void:
 			"_beam_hits": "beam selection scratch, presentation-free but never carried",
 			"_beam_keys": "beam selection scratch",
 			"_vignette": "presentation", "_fx": "presentation",
+			"_aim_mode_pref": "preference: shapes only the record this peer stages",
+			"_flash_pref": "preference", "_ally_fx_pref": "preference",
+			"sandbox_mode": "solo Test Bench configuration; a session refuses it",
+			"_sandbox": "solo Test Bench bookkeeping; never snapshotted or hashed",
+			"_hit_arcs": "presentation: frame-aged in _present",
+			"_skill_rings": "presentation: frame-aged in _present",
+			"_skill_ready_pulse": "presentation: frame-aged in _present",
+			"_skill_was_cooling": "presentation: ready-pulse edge latch",
+			"_clarity": "presentation",
 			"_order": "rebuilt whole in _depth_sort",
 			"_band_count": "scratch for _depth_sort",
 			"thresholds": "derived: _refresh_thresholds from subnet",
@@ -7697,6 +7985,10 @@ func _after_restore(after_tick: int, raw: Dictionary) -> void:
 	_clear_voice_edges()
 	_boss_row = EnemyTable.boss_index(subnet)
 	_worm_boss_regen_flash = 0.0
+	_hit_arcs.clear()
+	_skill_rings.clear()
+	_skill_ready_pulse = 0.0
+	_skill_was_cooling = false
 	tick = after_tick
 	lockstep.executed = after_tick + 1
 	_sync_ring_roster()
