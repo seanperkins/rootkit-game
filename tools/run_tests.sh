@@ -31,6 +31,8 @@ SUITES=(
   test_relay_frame test_relay_rooms test_relay test_transport_punch test_update
   test_deterministic_math test_start_delay test_offer_manager
   test_caches test_program_skills test_crits_loot test_wave_theatre_security
+  test_input_prompts test_subnet_palette test_tactical_hud test_run_inspector
+  test_sandbox_and_juice test_wave2_ui
   test_invariants
 )
 if [ "$#" -eq 0 ]; then
