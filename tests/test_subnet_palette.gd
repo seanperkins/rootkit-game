@@ -9,7 +9,8 @@ var finished := {}
 
 const CASES := ["three_subnets_look_different", "out_of_range_subnets_clamp",
 	"subnet_one_is_the_classic_look", "floor_faces_and_edges_keep_their_order",
-	"entities_stand_out_from_every_floor", "zone_borders_keep_their_identity",
+	"entities_stand_out_from_every_floor", "standing_wireframes_never_pass_for_gold",
+	"zone_borders_keep_their_identity",
 	"renderers_wear_the_current_subnet"]
 
 const KEYS := ["ground", "line", "edge", "glow", "face_near", "face_side", "rib",
@@ -27,6 +28,7 @@ func _initialize() -> void:
 	subnet_one_is_the_classic_look()
 	floor_faces_and_edges_keep_their_order()
 	entities_stand_out_from_every_floor()
+	standing_wireframes_never_pass_for_gold()
 	zone_borders_keep_their_identity()
 	await renderers_wear_the_current_subnet()
 	print("")
@@ -160,6 +162,26 @@ func entities_stand_out_from_every_floor() -> void:
 			_require("subnet %d: %s reads over the circuitry" % [n, id],
 				_contrast(colours[id], pal.circuit_hue * 0.5) >= 2.5)
 	finished["entities_stand_out_from_every_floor"] = true
+
+## Walls, rails and gate posts draw OVER the entities, so their lines must not
+## share a look with what is read as gold: apart in hue, or plainly paler.
+func standing_wireframes_never_pass_for_gold() -> void:
+	var golds := {"capture block": Color(1.6, 1.15, 0.35), "tier-2 shard": Color(2.1, 1.65, 0.35)}
+	for row in EnemyTable.all():
+		if row.id in [&"sentinel", &"data_courier"]:
+			golds[String(row.id)] = row.color
+	_check("four golds to stay clear of", golds.size(), 4)
+	for n in [1, 2, 3]:
+		var pal := SubnetPalette.for_subnet(n)
+		var lines: Array = pal.wall_hues + [pal.prop_edge, pal.gate_edge]
+		for line: Color in lines:
+			for gold in golds:
+				var other: Color = golds[gold]
+				var turn := absf(line.h - other.h)
+				var degrees := minf(turn, 1.0 - turn) * 360.0
+				_require("subnet %d: line %s passes for the %s" % [n, line, gold],
+					degrees >= 20.0 or other.s - line.s >= 0.3)
+	finished["standing_wireframes_never_pass_for_gold"] = true
 
 func zone_borders_keep_their_identity() -> void:
 	for n in [1, 2, 3]:
