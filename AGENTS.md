@@ -2,8 +2,8 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-ROOTKIT — a Godot 4.7 / GDScript bullet heaven where the build system is the
-hacking. No image assets, no font files, no `Area2D` anywhere.
+ROOTKIT — a Godot 4.7 / GDScript bullet heaven: compile exploits, hijack the
+swarm, outrun the collapse. No image assets, no font files, no `Area2D` anywhere.
 
 `codemaps/` describes the architecture — `architecture.md`, `audio.md`,
 `build.md`, `combat.md`, `data.md`, `net.md`, `ui.md`. **Read those before a

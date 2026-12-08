@@ -2,9 +2,9 @@
 
 [![ci](https://github.com/seanperkins/rootkit-game/actions/workflows/ci.yml/badge.svg)](https://github.com/seanperkins/rootkit-game/actions/workflows/ci.yml)
 
-A bullet heaven where the build system is the hacking. You are a rogue process
-in a corporate network; you move, everything else fires itself, and your power
-comes from compiling exploits out of typed modules.
+**Compile exploits. Hijack the swarm. Outrun the collapse.** You are a rogue
+process in a corporate network; you move, everything else fires itself, and your
+power comes from compiling exploits out of typed modules.
 
 Godot 4.7, GDScript, no image assets, no external sound files.
 

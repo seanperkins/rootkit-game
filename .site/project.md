@@ -2,7 +2,7 @@
 schemaVersion: 1
 slug: rootkit-game
 title: "ROOTKIT"
-tagline: "A bullet heaven where compiling exploits is the weapon system."
+tagline: "Compile exploits. Hijack the swarm. Outrun the collapse."
 why: "I wanted to build a bullet heaven from scratch in Godot 4 without leaning on image or sound assets — every enemy, projectile, arena, shader, and darksynth stem is generated in code. Centering the weapon system on compiling typed exploit modules (vector + trigger + payload) into 20 fusion recipes, backing it with 4-player deterministic lockstep co-op, and generating the field manual straight from the game's own data tables kept the whole project feeling like one cohesive machine."
 kind: game
 tags: ["godot", "bullet-heaven", "roguelike", "co-op", "procedural"]

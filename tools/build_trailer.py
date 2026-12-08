@@ -409,7 +409,7 @@ def build_trailer() -> None:
     make_logo_card(
         card_intro,
         "> INJECTING PROCESS // SUBNET 01",
-        "A BULLET HEAVEN WHERE THE BUILD SYSTEM IS THE HACKING",
+        "COMPILE EXPLOITS. HIJACK THE SWARM. OUTRUN THE COLLAPSE.",
     )
     make_kinetic_card(
         card_compile,
