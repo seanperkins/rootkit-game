@@ -5,11 +5,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ROOTKIT — a Godot 4.7 / GDScript bullet heaven where the build system is the
 hacking. No image assets, no font files, no `Area2D` anywhere.
 
+`codemaps/` describes the architecture — `architecture.md`, `audio.md`,
+`build.md`, `combat.md`, `data.md`, `net.md`, `ui.md`. **Read those before a
+change that spans files.** They are generated; do not hand-edit them, and put
+anything worth keeping here instead.
+
 ## Commands
 
 ```bash
 godot                          # play, from the project root
-tools/run_tests.sh             # 66 suites + the perf gate
+tools/run_tests.sh             # 79 suites + the perf gate
 tools/run_tests.sh --fast      # skip the perf gate
 tools/run_tests.sh test_build test_slots perf_milestone0  # selected suites + perf
 godot -s res://tools/shot_cards.gd                # one screenshot -> /tmp/*.png (needs a window; see below)
@@ -21,8 +26,8 @@ rendering driver: `get_texture()` is null and every `tools/shot_*.gd` now exits 
 saying so. Run them windowed; from a sandboxed shell that also needs
 window-server access, which the Bash sandbox denies.
 
-**`test_transport_loopback` and `test_relay` need real UDP on 127.0.0.1**, which the Bash
-sandbox denies (`enet_socket_send` errors). Run it, and the full runner, with
+**`test_transport_loopback`, `test_relay` and `test_transport_punch` need real UDP on 127.0.0.1**, which the Bash
+sandbox denies (`enet_socket_send` errors). Run them, and the full runner, with
 the sandbox disabled. `tools/determinism_probe.gd` prints one `tick hash` per
 tick; its output must be byte-identical across arm64 and x86_64.
 
@@ -58,13 +63,9 @@ truncate files as a substitute. Keep existing delete permissions unchanged.
 
 ## Architecture
 
-`codemaps/` describes the shape — `architecture.md`, `audio.md`, `build.md`,
-`combat.md`, `data.md`, `net.md`, `ui.md`. **Read those before a change that spans files.**
-They are generated; do not hand-edit them, and put anything worth keeping here
-instead.
-
-What follows is not a description of the architecture. It is the set of rules
-that architecture depends on, each of which has been broken at least once:
+What follows is not a description of the architecture (see `codemaps/` above).
+It is the set of rules that architecture depends on, each of which has been
+broken at least once:
 
 - **The pure layers stay pure.** `scripts/build/`, `scripts/run/feel.gd`,
   `scripts/audio/synth.gd`, `scripts/net/lockstep.gd`,
@@ -89,7 +90,9 @@ that architecture depends on, each of which has been broken at least once:
   stream. The tick reads no device, clock or connection; it reads records. A
   card or fusion pick is a STAGED input record, not a callback: `choose_card`
   and friends stage it, the next submit carries it, and the tick that consumes
-  that record applies it. The hitstop is a tick count above the guard, and no
+  that record applies it. `SandboxController` (Test Bench) is the sole solo-only
+  exception — it mutates simulation state directly and is never reachable in
+  co-op. The hitstop is a tick count above the guard, and no
   code writes `Engine.time_scale`.
 - **Entities are packed arrays over a spatial grid**, not nodes, and
   `Population.despawn` swap-removes the tail into the freed slot. See the
@@ -182,6 +185,11 @@ the site; this is the index.
   totals of the pass it was first marked in. Flip beats death. `ON_HIT`,
   `ON_KILL` and `ON_DAMAGE_TAKEN` are three different conditions — do not fire
   them from one loop.
+- **`grid` is pure intra-tick derived state (`INV-01`).** Nothing in the tick
+  may read `grid` before `_step3_rebuild` refills it from live populations;
+  otherwise a peer restoring a snapshot (which does not carry `grid`) sees an
+  empty grid on tick `R+1` and diverges from the host. Pinned by
+  `test_invariants`.
 - **Every id in `meta_screen.BUFFS` must exist in `SaveGame._default()["buffs"]`.**
   `_refresh` indexes it with no `.get`, so a missing name crashes the shop on open.
 - **Every id passed to `feel.emit` must exist in `Synth.build_bank()`.** The same
