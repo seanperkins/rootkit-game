@@ -193,6 +193,7 @@ ENEMY_NOTES = {
     "sentinel_array": "Subnet 1. Capture four spires to expose the shielded core. Hold each for seven seconds; teammates can capture separately.",
     "worm_exe_segment": "Subnet 2. The head has 550 base integrity; bodies have 80 each. Land damage every twelve seconds to suppress regeneration. Four regeneration events maximum; head death clears the subnet.",
     "root_cause": "Subnet 3. Ambush above 66% integrity, a telegraphed three-shot barrage below that, and charges at 33%. The dash follows its warning.",
+    "data_courier": "Golden loot runner that flees across the arena for 25 s; intercept it before it escapes for burst shards and salvage.",
 }
 
 SHOP_NOTES = {
@@ -204,11 +205,14 @@ SHOP_NOTES = {
     "cpu_cycles": "Scales damage and corruption on every exploit.",
     "cooling": "You move faster. It no longer touches how fast anything fires.",
     "addressing": "Scales radius and projectile travel.",
+    "overclock_xp": "Multiplies XP earned from shards so builds climb ranks earlier.",
+    "branch_predict": "Raises critical-hit chance across every exploit.",
 }
 
 BEHAVIOUR_COLOR = {
     "chase": "#4dff8c", "charger": "#ffbf40", "flanker": "#8cfff2",
     "support": "#b3d9ff", "ambusher": "#d973ff", "ranged": "#ff8c8c",
+    "courier": "#ffd966",
 }
 
 STAT_LABEL = {

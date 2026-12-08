@@ -6,7 +6,32 @@ A bullet heaven where the build system is the hacking. You are a rogue process
 in a corporate network; you move, everything else fires itself, and your power
 comes from compiling exploits out of typed modules.
 
-Godot 4.7, GDScript, no image assets.
+Godot 4.7, GDScript, no image assets, no external sound files.
+
+[Download latest release](https://github.com/seanperkins/rootkit-game/releases/latest) ·
+[Field Manual](https://seanperkins.github.io/rootkit-game/) ·
+[Watch 48s Darksynth Trailer (.mp4)](.site/media/trailer.mp4)
+
+![ROOTKIT Subnet 1 gameplay](.site/cover.png)
+
+## Gameplay
+
+| Swarm Combat | Exploit Compiler & Quick-Peek |
+|---|---|
+| ![Subnet 1 swarm combat](.site/media/clips/combat.gif) | ![Drafting modules and live Quick-Peek DPS inspector](.site/media/clips/compile.gif) |
+| **3 Subnets & Unique Bosses** | **Active Arena Collapse Escape** |
+| ![Subnet 2 Worm.exe and Subnet 3 Root Cause boss encounters](.site/media/clips/bosses.gif) | ![Escaping the collapsing arena toward the teleporter](.site/media/clips/collapse.gif) |
+
+<details>
+<summary>More screenshots — Draft, Pause Inspector, Test Bench, and Subnets 1–3</summary>
+
+| | |
+|---|---|
+| ![Subnet 1 combat](.site/shots/subnet-1-combat.png) | ![Module draft and fusion badges](.site/shots/draft-and-fusion.png) |
+| ![3-column Pause & Build Inspector](.site/shots/pause-inspector.png) | ![Interactive Test Bench sandbox](.site/shots/test-bench.png) |
+| ![Subnet 2 Worm.exe boss](.site/shots/subnet-2-boss.png) | ![Subnet 3 Root Cause boss](.site/shots/subnet-3-combat.png) |
+
+</details>
 
 ## Run it
 
@@ -195,7 +220,7 @@ what lets a suite drive it with no viewport. Audio is synthesized in code —
 there are no sound files either.
 
 `codemaps/` breaks each of those down further — the tick pipeline, the compiler's
-fold rules, every table value. `CLAUDE.md` collects the invariants that break
+fold rules, every table value. `AGENTS.md` collects the invariants that break
 quietly, which is the part worth reading before changing any of it.
 
 ## Tests
