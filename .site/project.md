@@ -42,6 +42,22 @@ screenshots:
   - src: ./shots/manual-phone.png
     alt: "The ROOTKIT Field Manual on mobile: responsive green monospace layout with stacked subnet, enemy, module, and exploit statistics."
     device: phone
+videos:
+  - src: ./media/trailer.mp4
+    title: "ROOTKIT trailer: 48 seconds of gameplay set to the game's generated darksynth soundtrack."
+    poster: ./media/trailer-poster.png
+  - src: ./media/clips/combat.mp4
+    title: "Subnet 1 swarm combat."
+    loop: true
+  - src: ./media/clips/compile.mp4
+    title: "Drafting modules with the live Quick-Peek DPS inspector."
+    loop: true
+  - src: ./media/clips/bosses.mp4
+    title: "Subnet 2 Worm.exe and Subnet 3 Root Cause boss encounters."
+    loop: true
+  - src: ./media/clips/collapse.mp4
+    title: "Escaping the collapsing arena toward the teleporter."
+    loop: true
 palette:
   source: "tools/manual_template.html (CSS variables); rule is its --rule-hi. Dark only: ROOTKIT and its field manual share one phosphor-on-obsidian terminal look."
   dark:
