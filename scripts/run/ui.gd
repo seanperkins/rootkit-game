@@ -94,6 +94,8 @@ var _route_screen := false
 var _route_status: Label
 var _end: Control
 var _end_button: Button
+var _copy_code_button: Button
+var _last_share_code := ""
 ## Tactical HUD (untyped: loaded by path), inspectors and the Test Bench drawer.
 var _pips
 var _radar
@@ -559,6 +561,18 @@ func _build() -> void:
 	_end.add_child(again)
 	again.pressed.connect(_restart)
 	_end_button = again
+	var copy_btn := Button.new()
+	copy_btn.name = "CopyCode"
+	copy_btn.text = "COPY CODE"
+	copy_btn.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	copy_btn.offset_left = 356
+	copy_btn.offset_top = -76
+	copy_btn.offset_right = 536
+	copy_btn.offset_bottom = -40
+	copy_btn.custom_minimum_size = Vector2(180, 36)
+	_end.add_child(copy_btn)
+	copy_btn.pressed.connect(_copy_build_code)
+	_copy_code_button = copy_btn
 
 func _mode_tags() -> PackedStringArray:
 	var tags := PackedStringArray()
@@ -1640,16 +1654,27 @@ func _on_end(won: bool, salvage: int) -> void:
 	var mode_tags := _mode_tags()
 	if not mode_tags.is_empty():
 		head += "   [%s]" % " / ".join(mode_tags)
+	var ls: int = run.local_slot
+	var seed_val := int(run._session.descriptor.get("seed", 0)) if run._session != null else 0
+	var prog_id := ProgramTable.clean(run.program_name(ls).to_lower())
+	var summary := BuildShare.summarize_loadout(
+		run.loadouts[ls], seed_val, prog_id, run.security_level, run.turbo_mode)
+	var report: Array = run.exploit_report(ls)
+	var breakdown := BuildShare.damage_breakdown(report, 10)
+	var archetype := BuildShare.classify_archetype(summary, report)
+	_last_share_code = BuildShare.encode(summary)
+	if _copy_code_button != null:
+		_copy_code_button.text = "COPY CODE"
 	var rows := [
+		"  archetype      %s" % archetype,
+		"  build code     %s" % _last_share_code,
 		"",
-		"  outcome        %s" % ("ICE terminated" if won else
-			"died on subnet %d" % run.subnet),
-		"  subnet         %d of %d" % [run.subnet,
-			SpawnDirector.CAMPAIGN_SUBNETS],
-		"  time in subnet %d:%02d" % [int(elapsed) / 60, int(elapsed) % 60],
-		"  level          %d" % run.level,
-		"  kills          %d" % run.kills[run.local_slot],
-		"  flips          %d" % run.flips[run.local_slot],
+		"  outcome        %-26s  subnet   %d of %d" % [
+			"ICE terminated" if won else "died on subnet %d" % run.subnet,
+			run.subnet, SpawnDirector.CAMPAIGN_SUBNETS],
+		"  time in subnet %-26s  level    %d" % [
+			"%d:%02d" % [int(elapsed) / 60, int(elapsed) % 60], run.level],
+		"  kills          %-26d  flips    %d" % [run.kills[ls], run.flips[ls]],
 		"  salvage        %s" % ("%d banked" % salvage if won else
 			"lost since the last clear"),
 		"",
@@ -1663,26 +1688,40 @@ func _on_end(won: bool, salvage: int) -> void:
 	else:
 		for line in bl:
 			rows.append("    " + line)
-	var report: Array = run.exploit_report(run.local_slot)
-	if not report.is_empty():
+	if not breakdown.is_empty():
 		var max_dmg := 0.0
-		for entry in report:
+		for entry in breakdown:
 			max_dmg = maxf(max_dmg, float(entry.get("damage", 0.0)))
 		rows.append("")
 		rows.append("  exploit breakdown")
-		rows.append("    %-21s  %-10s  %8s  %10s  %6s  %5s" % [
-			"EXPLOIT", "SHARE", "DMG", "DPS", "K", "F"])
-		for entry in report:
-			var ename := "%s R%d" % [String(entry.get("name", "?")), int(entry.get("rank", 1))]
+		rows.append("    %-20s  %-10s  %-17s  %8s  %10s  %6s  %5s" % [
+			"EXPLOIT", "PEAK", "SHARE", "DMG", "DPS", "K", "F"])
+		for entry in breakdown:
+			var ename := "%s R%d" % [String(entry.get("vector_name", "?")), int(entry.get("rank", 1))]
 			var dmg := float(entry.get("damage", 0.0))
 			var dps := float(entry.get("dps", 0.0))
 			var k := int(entry.get("kills", 0))
 			var fl := int(entry.get("flips", 0))
-			rows.append("    %-21s  %s  %8d  %8.1f/s  %5dK  %4dF" % [
-				ename, _dps_bar(dmg, max_dmg, 10), roundi(dmg), dps, k, fl])
+			var share_bar := String(entry.get("ascii_bar", "[░░░░░░░░░░] 0%"))
+			rows.append("    %-20s  %s  %-17s  %8d  %8.1f/s  %5dK  %4dF" % [
+				ename, _dps_bar(dmg, max_dmg, 10), share_bar, roundi(dmg), dps, k, fl])
 	t.text = head + "\n" + "\n".join(rows)
 	t.add_theme_color_override("font_color", FG if won else WARN)
 	_end.visible = true
+
+func _copy_build_code() -> void:
+	if _last_share_code.is_empty():
+		return
+	if DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
+		DisplayServer.clipboard_set(_last_share_code)
+	if _copy_code_button != null:
+		_copy_code_button.text = "COPIED"
+
+func copy_code_button() -> Button:
+	return _copy_code_button
+
+func last_share_code() -> String:
+	return _last_share_code
 
 func _restart() -> void:
 	get_tree().change_scene_to_file("res://scenes/main.tscn")
