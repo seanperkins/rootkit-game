@@ -190,7 +190,7 @@ func archetype_classification_profiles() -> void:
 		"exploits": [_make_row(&"packet", 1, &"interval", 1)],
 	}
 	_check("starter build classifies as CLEAN EXPLOIT",
-		BuildShare.classify_archetype(starter, [{"name": "packet()", "damage": 120.0}]),
+		BuildShare.classify_archetype(starter, BuildShare.damage_breakdown([{"name": "packet()", "damage": 120.0}])),
 		BuildShare.ARCH_CLEAN)
 
 	var fusion_build := {
@@ -211,7 +211,7 @@ func archetype_classification_profiles() -> void:
 		],
 	}
 	_check("corruption/botnet build classifies as ZERO-DAY SWARMLORD",
-		BuildShare.classify_archetype(swarm_build, [{"name": "chain()", "damage": 400.0, "flips": 18}]),
+		BuildShare.classify_archetype(swarm_build, BuildShare.damage_breakdown([{"name": "chain()", "damage": 400.0, "flips": 18}])),
 		BuildShare.ARCH_SWARMLORD)
 
 	var flip_driven := {
@@ -219,7 +219,7 @@ func archetype_classification_profiles() -> void:
 		"exploits": [_make_row(&"broadcast", 2, &"interval", 2, &"corrupt", 2)],
 	}
 	_check("high flip telemetry drives ZERO-DAY SWARMLORD",
-		BuildShare.classify_archetype(flip_driven, [{"name": "broadcast()", "damage": 300.0, "flips": 14}]),
+		BuildShare.classify_archetype(flip_driven, BuildShare.damage_breakdown([{"name": "broadcast()", "damage": 300.0, "flips": 14}])),
 		BuildShare.ARCH_SWARMLORD)
 
 	var tank_build := {
@@ -259,8 +259,6 @@ func archetype_classification_profiles() -> void:
 		],
 	}
 	_check("overclock cadence build classifies as KERNEL OVERCLOCK",
-		BuildShare.classify_archetype(overclock_build, []), BuildShare.ARCH_OVERCLOCK)
-	_check("classification is deterministic",
 		BuildShare.classify_archetype(overclock_build, []), BuildShare.ARCH_OVERCLOCK)
 	finished["archetype_classification_profiles"] = true
 
@@ -328,19 +326,32 @@ func end_screen_displays_archetype_share_bars_and_copy_code() -> void:
 	r._exploit_dmg[r._gid(ls, 1)] = 380.0
 	r.director.elapsed = 100.0
 
-	ui._on_end(true, 750)
+	r.emit_signal("run_ended", true, 750)
 	var etext: Label = ui._end.get_node("Text")
 	var t: String = etext.text
-	var code: String = ui.last_share_code()
+	var code := ""
+	for line in t.split("\n"):
+		var s := line.strip_edges()
+		if s.begins_with("build code"):
+			code = s.substr("build code".length()).strip_edges()
+			break
 	_check("end screen displays classified archetype", t.contains(BuildShare.ARCH_FUSION), true)
-	_check("end screen displays RK1 build share code", code.begins_with("RK1-") and t.contains(code), true)
+	_check("end screen displays RK1 build share code", code.begins_with("RK1-"), true)
 	_check("end screen displays per-vector share bar", t.contains("[██████░░░░] 62%"), true)
 	var dec := BuildShare.decode(code)
 	_check("end screen share code decodes cleanly", dec["ok"] and dec["exploits"].size() == 2, true)
-	var copy_btn: Button = ui.copy_code_button()
+	var copy_btn: Button = ui._end.get_node("CopyCode")
 	_check("copy code button exists on end screen", copy_btn != null and copy_btn.visible, true)
-	copy_btn.pressed.emit()
-	_check("clicking copy code updates button state safely", copy_btn.text, "COPIED")
+	if DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
+		_check("copy code button enabled when clipboard is available", copy_btn.disabled, false)
+		copy_btn.pressed.emit()
+		_check("clipboard receives exact build share code", DisplayServer.clipboard_get(), code)
+		_check("clicking copy code confirms COPIED", copy_btn.text, "COPIED")
+	else:
+		_check("copy code button disabled without clipboard support", copy_btn.disabled, true)
+		_check("copy code button labels missing clipboard", copy_btn.text, "NO CLIPBOARD")
+		ui._copy_build_code()
+		_check("copy handler never fakes COPIED without clipboard", copy_btn.text, "NO CLIPBOARD")
 
 	var original_size := root.size
 	root.size = Vector2i(1280, 720)

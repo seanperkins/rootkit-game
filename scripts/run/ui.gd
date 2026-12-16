@@ -1661,10 +1661,12 @@ func _on_end(won: bool, salvage: int) -> void:
 		run.loadouts[ls], seed_val, prog_id, run.security_level, run.turbo_mode)
 	var report: Array = run.exploit_report(ls)
 	var breakdown := BuildShare.damage_breakdown(report, 10)
-	var archetype := BuildShare.classify_archetype(summary, report)
+	var archetype := BuildShare.classify_archetype(summary, breakdown)
 	_last_share_code = BuildShare.encode(summary)
 	if _copy_code_button != null:
-		_copy_code_button.text = "COPY CODE"
+		var has_clip := DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD)
+		_copy_code_button.disabled = not has_clip
+		_copy_code_button.text = "COPY CODE" if has_clip else "NO CLIPBOARD"
 	var rows := [
 		"  archetype      %s" % archetype,
 		"  build code     %s" % _last_share_code,
@@ -1689,9 +1691,7 @@ func _on_end(won: bool, salvage: int) -> void:
 		for line in bl:
 			rows.append("    " + line)
 	if not breakdown.is_empty():
-		var max_dmg := 0.0
-		for entry in breakdown:
-			max_dmg = maxf(max_dmg, float(entry.get("damage", 0.0)))
+		var max_dmg: float = float(breakdown[0].get("damage", 0.0))
 		rows.append("")
 		rows.append("  exploit breakdown")
 		rows.append("    %-20s  %-10s  %-17s  %8s  %10s  %6s  %5s" % [
@@ -1714,14 +1714,8 @@ func _copy_build_code() -> void:
 		return
 	if DisplayServer.has_feature(DisplayServer.FEATURE_CLIPBOARD):
 		DisplayServer.clipboard_set(_last_share_code)
-	if _copy_code_button != null:
-		_copy_code_button.text = "COPIED"
-
-func copy_code_button() -> Button:
-	return _copy_code_button
-
-func last_share_code() -> String:
-	return _last_share_code
+		if _copy_code_button != null:
+			_copy_code_button.text = "COPIED"
 
 func _restart() -> void:
 	get_tree().change_scene_to_file("res://scenes/main.tscn")

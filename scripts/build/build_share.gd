@@ -402,8 +402,9 @@ static func damage_breakdown(report: Array, bar_width: int = 10) -> Array:
 		r["ascii_bar"] = "[%s%s] %d%%" % ["█".repeat(filled), "░".repeat(w - filled), pct]
 	return rows
 
-## Deterministic run archetype title derived from final build and damage breakdown.
-static func classify_archetype(build_summary: Dictionary, report: Array = []) -> String:
+## Deterministic run archetype title derived from final build and sorted
+## damage_breakdown() rows.
+static func classify_archetype(build_summary: Dictionary, breakdown: Array = []) -> String:
 	_ensure_tables()
 	var exploits: Array = build_summary.get("exploits", [])
 	var program := ProgramTable.clean(String(build_summary.get("program", "operator")))
@@ -457,12 +458,13 @@ static func classify_archetype(build_summary: Dictionary, report: Array = []) ->
 	if exploit_count == 0:
 		return ARCH_CLEAN
 
-	var breakdown := damage_breakdown(report)
 	var total_flips := 0
 	for r in breakdown:
-		total_flips += int(r.get("flips", 0))
-	if not breakdown.is_empty() and int(breakdown[0]["pct"]) >= 65:
-		var top_name := String(breakdown[0]["vector_name"])
+		if r is Dictionary:
+			total_flips += int(r.get("flips", 0))
+	if not breakdown.is_empty() and breakdown[0] is Dictionary \
+			and int(breakdown[0].get("pct", 0)) >= 65:
+		var top_name := String(breakdown[0].get("vector_name", ""))
 		var top_id: StringName = _display_to_id_cache.get(top_name, StringName(top_name))
 		if top_id in BOTNET_IDS or top_id == &"chain":
 			botnet_score += 1
