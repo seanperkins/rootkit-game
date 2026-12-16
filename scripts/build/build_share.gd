@@ -5,6 +5,8 @@ class_name BuildShare extends RefCounted
 
 const VERSION := 1
 const PREFIX := "RK1"
+const MAX_CODE_LENGTH := 128
+const MAX_FINITE_DAMAGE := 1.0e308
 const PROGRAM_CODES := ["O", "G", "B", "V"]
 const HEX_DIGITS := "0123456789ABCDEF"
 
@@ -106,16 +108,16 @@ static func summarize_loadout(lo: Loadout, seed_val: int = 0,
 ## Encode a build summary dictionary into a compact, checksummed RK1 share code.
 static func encode(build_summary: Dictionary) -> String:
 	_ensure_tables()
-	var seed_val: int = int(build_summary.get("seed", 0)) & 0xFFFFFFFF
-	var program: String = ProgramTable.clean(String(build_summary.get("program", "operator")))
-	var sec: int = clampi(int(build_summary.get("sec", 0)), 0, SessionRules.MAX_SECURITY)
-	var turbo: bool = bool(build_summary.get("turbo", false))
+	var seed_val: int = _as_int(build_summary.get("seed", 0), 0) & 0xFFFFFFFF
+	var program: String = ProgramTable.clean(_as_str(build_summary.get("program", "operator"), "operator"))
+	var sec: int = clampi(_as_int(build_summary.get("sec", 0), 0), 0, SessionRules.MAX_SECURITY)
+	var turbo: bool = _as_bool(build_summary.get("turbo", false), false)
 	var seed_hex := "%X" % seed_val
 	var prog_code: String = PROGRAM_CODES[ProgramTable.index(program)]
 	var meta := "%s%d%s" % [prog_code, sec, "T" if turbo else ""]
 
 	var encoded_rows: PackedStringArray = PackedStringArray()
-	var exploits: Array = build_summary.get("exploits", [])
+	var exploits: Array = _as_array(build_summary.get("exploits", []))
 	for i in mini(exploits.size(), Loadout.MAX_EXPLOITS):
 		var row = exploits[i]
 		if not (row is Dictionary):
@@ -128,10 +130,10 @@ static func encode(build_summary: Dictionary) -> String:
 	return "%s-%s" % [body, _crc8_hex(body)]
 
 static func _encode_exploit_row(row: Dictionary) -> String:
-	var vid := StringName(String(row.get("vector", "")))
+	var vid := StringName(_as_str(row.get("vector", ""), ""))
 	if vid == &"":
 		return ""
-	var vrank := clampi(int(row.get("vector_rank", 1)), 1, 9)
+	var vrank := clampi(_as_int(row.get("vector_rank", 1), 1), 1, 9)
 	var fused := false
 	var out := ""
 	if _recipe_idx_cache.has(vid):
@@ -151,26 +153,28 @@ static func _encode_exploit_row(row: Dictionary) -> String:
 		return ""
 
 	if not fused:
-		var tid := StringName(String(row.get("trigger", "")))
+		var tid := StringName(_as_str(row.get("trigger", ""), ""))
 		if tid != &"" and _module_idx_cache.has(tid):
 			var t_idx: int = _module_idx_cache[tid]
 			var tm: Module = _modules_cache[t_idx]
 			if tm.slot == Module.Slot.TRIGGER:
-				var trank := clampi(int(row.get("trigger_rank", 1)), 1, tm.max_rank)
+				var trank := clampi(_as_int(row.get("trigger_rank", 1), 1), 1, tm.max_rank)
 				out += "T%02X%d" % [t_idx, trank]
 
-	var pid := StringName(String(row.get("payload", "")))
+	var pid := StringName(_as_str(row.get("payload", ""), ""))
 	if pid != &"" and _module_idx_cache.has(pid):
 		var p_idx: int = _module_idx_cache[pid]
 		var pm: Module = _modules_cache[p_idx]
 		if pm.slot == Module.Slot.PAYLOAD:
-			var prank := clampi(int(row.get("payload_rank", 1)), 1, pm.max_rank)
+			var prank := clampi(_as_int(row.get("payload_rank", 1), 1), 1, pm.max_rank)
 			out += "P%02X%d" % [p_idx, prank]
 	return out
 
 ## Decode and validate an RK1 share code. Returns {"ok": true, ...} or {"ok": false, "error": ...}.
 static func decode(code: String) -> Dictionary:
 	_ensure_tables()
+	if code.length() > MAX_CODE_LENGTH:
+		return _err("code too long")
 	var clean := code.strip_edges().to_upper()
 	if clean.is_empty():
 		return _err("empty code")
@@ -217,11 +221,19 @@ static func decode(code: String) -> Dictionary:
 		var tokens := build_part.split(".", true)
 		if tokens.size() > Loadout.MAX_EXPLOITS:
 			return _err("too many exploits")
+		var seen_ids: Dictionary = {}
 		for tok in tokens:
 			var parsed := _decode_exploit_token(tok)
 			if not parsed.get("ok", false):
 				return _err(String(parsed.get("error", "invalid exploit")))
-			exploits.append(parsed["row"])
+			var row: Dictionary = parsed["row"]
+			for mid in [row["vector"], row["trigger"], row["payload"]]:
+				if mid == &"":
+					continue
+				if seen_ids.has(mid):
+					return _err("duplicate module id")
+				seen_ids[mid] = true
+			exploits.append(row)
 
 	return {
 		"ok": true,
@@ -341,25 +353,39 @@ static func _decode_exploit_token(tok: String) -> Dictionary:
 ## to 100% (or all 0% when total damage is zero) and ASCII bars `[██████░░░░] 62%`.
 static func damage_breakdown(report: Array, bar_width: int = 10) -> Array:
 	var w := maxi(1, bar_width)
+	var max_raw := 0.0
+	for entry in report:
+		if entry is Dictionary:
+			var d := _as_float(entry.get("damage", 0.0), 0.0)
+			if d > max_raw:
+				max_raw = d
+
 	var by_name: Dictionary = {}
+	var scaled_by_name: Dictionary = {}
 	for entry in report:
 		if not (entry is Dictionary):
 			continue
-		var vname := String(entry.get("vector_name", entry.get("name", "?")))
-		var raw_dmg := float(entry.get("damage", 0.0))
-		var dmg := raw_dmg if is_finite(raw_dmg) and raw_dmg > 0.0 else 0.0
-		var raw_dps := float(entry.get("dps", 0.0))
-		var dps := raw_dps if is_finite(raw_dps) and raw_dps > 0.0 else 0.0
-		var rank := int(entry.get("rank", 1))
-		var kills := maxi(0, int(entry.get("kills", 0)))
-		var flips := maxi(0, int(entry.get("flips", 0)))
+		var vname := _as_str(entry.get("vector_name", ""), "")
+		if vname.is_empty():
+			vname = _as_str(entry.get("name", "?"), "?")
+		var raw_dmg := _as_float(entry.get("damage", 0.0), 0.0)
+		var dmg := raw_dmg if raw_dmg > 0.0 else 0.0
+		var raw_dps := _as_float(entry.get("dps", 0.0), 0.0)
+		var dps := raw_dps if raw_dps > 0.0 else 0.0
+		var rank := _as_int(entry.get("rank", 1), 1)
+		var kills := maxi(0, _as_int(entry.get("kills", 0), 0))
+		var flips := maxi(0, _as_int(entry.get("flips", 0), 0))
+		var contrib := (dmg / max_raw) if max_raw > 0.0 else 0.0
 		if by_name.has(vname):
 			var acc: Dictionary = by_name[vname]
-			acc["damage"] = float(acc["damage"]) + dmg
-			acc["dps"] = float(acc["dps"]) + dps
+			var merged_dmg := float(acc["damage"]) + dmg
+			acc["damage"] = merged_dmg if is_finite(merged_dmg) else MAX_FINITE_DAMAGE
+			var merged_dps := float(acc["dps"]) + dps
+			acc["dps"] = merged_dps if is_finite(merged_dps) else MAX_FINITE_DAMAGE
 			acc["kills"] = int(acc["kills"]) + kills
 			acc["flips"] = int(acc["flips"]) + flips
 			acc["rank"] = maxi(int(acc["rank"]), rank)
+			scaled_by_name[vname] = float(scaled_by_name[vname]) + contrib
 		else:
 			by_name[vname] = {
 				"vector_name": vname,
@@ -371,26 +397,28 @@ static func damage_breakdown(report: Array, bar_width: int = 10) -> Array:
 				"kills": kills,
 				"flips": flips,
 			}
+			scaled_by_name[vname] = contrib
 
 	var rows: Array = []
 	for k in by_name.keys():
 		rows.append(by_name[k])
-	_sort_damage_rows(rows)
+	_sort_damage_rows(rows, scaled_by_name)
 
-	var total := 0.0
+	var total_scaled := 0.0
 	for r in rows:
-		total += float(r["damage"])
+		total_scaled += float(scaled_by_name[String(r["vector_name"])])
 
-	if total > 0.0:
+	if total_scaled > 0.0:
 		var remainders: Array = []
 		var pct_sum := 0
 		for i in rows.size():
-			var exact := float(rows[i]["damage"]) / total * 100.0
+			var sc := float(scaled_by_name[String(rows[i]["vector_name"])])
+			var exact := sc / total_scaled * 100.0
 			var base := floori(exact)
 			rows[i]["pct"] = base
 			pct_sum += base
 			remainders.append({"idx": i, "rem": exact - float(base)})
-		_sort_remainders(remainders, rows)
+		_sort_remainders(remainders, rows, scaled_by_name)
 		var leftover := 100 - pct_sum
 		for k in mini(leftover, remainders.size()):
 			var idx: int = remainders[k]["idx"]
@@ -406,10 +434,10 @@ static func damage_breakdown(report: Array, bar_width: int = 10) -> Array:
 ## damage_breakdown() rows.
 static func classify_archetype(build_summary: Dictionary, breakdown: Array = []) -> String:
 	_ensure_tables()
-	var exploits: Array = build_summary.get("exploits", [])
-	var program := ProgramTable.clean(String(build_summary.get("program", "operator")))
-	var sec := int(build_summary.get("sec", 0))
-	var turbo := bool(build_summary.get("turbo", false))
+	var exploits: Array = _as_array(build_summary.get("exploits", []))
+	var program := ProgramTable.clean(_as_str(build_summary.get("program", "operator"), "operator"))
+	var sec := clampi(_as_int(build_summary.get("sec", 0), 0), 0, SessionRules.MAX_SECURITY)
+	var turbo := _as_bool(build_summary.get("turbo", false), false)
 
 	var exploit_count := 0
 	var fusion_count := 0
@@ -421,23 +449,45 @@ static func classify_archetype(build_summary: Dictionary, breakdown: Array = [])
 	var offense_score := 0
 	var has_fork_sig := false
 
-	for entry in exploits:
+	for i in mini(exploits.size(), Loadout.MAX_EXPLOITS):
+		var entry = exploits[i]
 		if not (entry is Dictionary):
 			continue
-		var vid := StringName(String(entry.get("vector", "")))
+		var vid := StringName(_as_str(entry.get("vector", ""), ""))
 		if vid == &"":
 			continue
+		var is_fused := _recipe_idx_cache.has(vid)
+		var v_max_rank := 5
+		if is_fused:
+			v_max_rank = _recipes_cache[_recipe_idx_cache[vid]].fused.max_rank
+		elif _module_idx_cache.has(vid):
+			var vm: Module = _modules_cache[_module_idx_cache[vid]]
+			if vm.slot != Module.Slot.VECTOR:
+				continue
+			v_max_rank = vm.max_rank
+		else:
+			continue
 		exploit_count += 1
-		var is_fused := bool(entry.get("fused", false)) or _recipe_idx_cache.has(vid)
 		if is_fused:
 			fusion_count += 1
-		var tid := StringName(String(entry.get("trigger", "")))
-		var pid := StringName(String(entry.get("payload", "")))
-		total_ranks += maxi(1, int(entry.get("vector_rank", 1)))
-		if tid != &"":
-			total_ranks += maxi(1, int(entry.get("trigger_rank", 1)))
-		if pid != &"":
-			total_ranks += maxi(1, int(entry.get("payload_rank", 1)))
+		total_ranks += clampi(_as_int(entry.get("vector_rank", 1), 1), 1, v_max_rank)
+
+		var tid := &""
+		if not is_fused:
+			var raw_tid := StringName(_as_str(entry.get("trigger", ""), ""))
+			if raw_tid != &"" and _module_idx_cache.has(raw_tid):
+				var tm: Module = _modules_cache[_module_idx_cache[raw_tid]]
+				if tm.slot == Module.Slot.TRIGGER:
+					tid = raw_tid
+					total_ranks += clampi(_as_int(entry.get("trigger_rank", 1), 1), 1, tm.max_rank)
+
+		var pid := &""
+		var raw_pid := StringName(_as_str(entry.get("payload", ""), ""))
+		if raw_pid != &"" and _module_idx_cache.has(raw_pid):
+			var pm: Module = _modules_cache[_module_idx_cache[raw_pid]]
+			if pm.slot == Module.Slot.PAYLOAD:
+				pid = raw_pid
+				total_ranks += clampi(_as_int(entry.get("payload_rank", 1), 1), 1, pm.max_rank)
 
 		for mid in [vid, tid, pid]:
 			if mid == &"":
@@ -461,10 +511,10 @@ static func classify_archetype(build_summary: Dictionary, breakdown: Array = [])
 	var total_flips := 0
 	for r in breakdown:
 		if r is Dictionary:
-			total_flips += int(r.get("flips", 0))
+			total_flips += maxi(0, _as_int(r.get("flips", 0), 0))
 	if not breakdown.is_empty() and breakdown[0] is Dictionary \
-			and int(breakdown[0].get("pct", 0)) >= 65:
-		var top_name := String(breakdown[0].get("vector_name", ""))
+			and _as_int(breakdown[0].get("pct", 0), 0) >= 65:
+		var top_name := _as_str(breakdown[0].get("vector_name", ""), "")
 		var top_id: StringName = _display_to_id_cache.get(top_name, StringName(top_name))
 		if top_id in BOTNET_IDS or top_id == &"chain":
 			botnet_score += 1
@@ -492,39 +542,63 @@ static func classify_archetype(build_summary: Dictionary, breakdown: Array = [])
 		return ARCH_OVERCLOCK
 	return ARCH_CLEAN
 
-static func _sort_damage_rows(rows: Array) -> void:
+static func _sort_damage_rows(rows: Array, scaled: Dictionary) -> void:
 	for i in range(1, rows.size()):
 		var cur: Dictionary = rows[i]
 		var j := i - 1
-		while j >= 0 and _damage_row_before(cur, rows[j]):
+		while j >= 0 and _damage_row_before(cur, rows[j], scaled):
 			rows[j + 1] = rows[j]
 			j -= 1
 		rows[j + 1] = cur
 
-static func _damage_row_before(a: Dictionary, b: Dictionary) -> bool:
-	var da := float(a["damage"])
-	var db := float(b["damage"])
-	if da != db:
-		return da > db
+static func _damage_row_before(a: Dictionary, b: Dictionary, scaled: Dictionary) -> bool:
+	var sa := float(scaled[String(a["vector_name"])])
+	var sb := float(scaled[String(b["vector_name"])])
+	if sa != sb:
+		return sa > sb
 	return String(a["vector_name"]) < String(b["vector_name"])
 
-static func _sort_remainders(rems: Array, rows: Array) -> void:
+static func _sort_remainders(rems: Array, rows: Array, scaled: Dictionary) -> void:
 	for i in range(1, rems.size()):
 		var cur: Dictionary = rems[i]
 		var j := i - 1
-		while j >= 0 and _remainder_before(cur, rems[j], rows):
+		while j >= 0 and _remainder_before(cur, rems[j], rows, scaled):
 			rems[j + 1] = rems[j]
 			j -= 1
 		rems[j + 1] = cur
 
-static func _remainder_before(a: Dictionary, b: Dictionary, rows: Array) -> bool:
+static func _remainder_before(a: Dictionary, b: Dictionary, rows: Array, scaled: Dictionary) -> bool:
 	var ra := float(a["rem"])
 	var rb := float(b["rem"])
 	if absf(ra - rb) > 1e-9:
 		return ra > rb
 	var row_a: Dictionary = rows[int(a["idx"])]
 	var row_b: Dictionary = rows[int(b["idx"])]
-	return _damage_row_before(row_a, row_b)
+	return _damage_row_before(row_a, row_b, scaled)
+
+static func _as_int(v: Variant, fallback: int = 0) -> int:
+	if typeof(v) == TYPE_INT:
+		return int(v)
+	if typeof(v) == TYPE_FLOAT and is_finite(float(v)):
+		return int(v)
+	return fallback
+
+static func _as_float(v: Variant, fallback: float = 0.0) -> float:
+	if typeof(v) == TYPE_FLOAT or typeof(v) == TYPE_INT:
+		var f := float(v)
+		return f if is_finite(f) else fallback
+	return fallback
+
+static func _as_str(v: Variant, fallback: String = "") -> String:
+	if typeof(v) == TYPE_STRING or typeof(v) == TYPE_STRING_NAME:
+		return String(v)
+	return fallback
+
+static func _as_bool(v: Variant, fallback: bool = false) -> bool:
+	return bool(v) if typeof(v) == TYPE_BOOL else fallback
+
+static func _as_array(v: Variant) -> Array:
+	return v if v is Array else []
 
 static func _crc8_hex(text: String) -> String:
 	var crc := 0

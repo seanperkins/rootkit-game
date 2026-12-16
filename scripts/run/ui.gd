@@ -1656,7 +1656,8 @@ func _on_end(won: bool, salvage: int) -> void:
 		head += "   [%s]" % " / ".join(mode_tags)
 	var ls: int = run.local_slot
 	var seed_val := int(run._session.descriptor.get("seed", 0)) if run._session != null else 0
-	var prog_id := ProgramTable.clean(run.program_name(ls).to_lower())
+	var raw_prog: Variant = run._program[ls] if ls >= 0 and ls < run._program.size() else "operator"
+	var prog_id := ProgramTable.clean(raw_prog)
 	var summary := BuildShare.summarize_loadout(
 		run.loadouts[ls], seed_val, prog_id, run.security_level, run.turbo_mode)
 	var report: Array = run.exploit_report(ls)

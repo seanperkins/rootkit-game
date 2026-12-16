@@ -13,6 +13,7 @@ const CASES := [
 	"round_trip_single_vector_and_bare",
 	"round_trip_multi_vector_and_fusions",
 	"rejects_invalid_and_corrupted_codes",
+	"hostile_inputs_do_not_crash",
 	"archetype_classification_profiles",
 	"damage_breakdown_shares_and_zero_edge_case",
 	"end_screen_displays_archetype_share_bars_and_copy_code",
@@ -26,6 +27,7 @@ func _initialize() -> void:
 	round_trip_single_vector_and_bare()
 	round_trip_multi_vector_and_fusions()
 	rejects_invalid_and_corrupted_codes()
+	hostile_inputs_do_not_crash()
 	archetype_classification_profiles()
 	damage_breakdown_shares_and_zero_edge_case()
 	await end_screen_displays_archetype_share_bars_and_copy_code()
@@ -153,33 +155,96 @@ func rejects_invalid_and_corrupted_codes() -> void:
 		"turbo": false,
 		"exploits": [_make_row(&"packet", 2, &"interval", 1, &"corrupt", 3, false)],
 	})
-	# Flip a character inside the build payload without updating checksum.
-	var flipped := valid.substr(0, valid.length() - 4) + ("9" if valid.substr(valid.length() - 4, 1) != "9" else "8") + valid.substr(valid.length() - 3)
-	# Craft structurally invalid bodies WITH valid checksums so structural validation is exercised too.
-	var bad_bodies := [
-		"RK2-1-O0-NONE",
-		"RK1-ZZZZ-O0-NONE",
-		"RK1-1-X0-NONE",
-		"RK1-1-O9-NONE",
-		"RK1-1-O0X-NONE",
-		"RK1-1-O0-FF1",
-		"RK1-1-O0-041",
-		"RK1-1-O0-010",
-		"RK1-1-O0-F001T041",
-		"RK1-1-O0-011JUNK",
-		"RK1-1-O0-011.001.021.031.0B1.0C1",
+	# Mutate payload rank from valid "3" to structurally valid "2" without updating CRC.
+	var rank_flipped := valid.substr(0, valid.length() - 4) + "2" + valid.substr(valid.length() - 3)
+	var rank_res := BuildShare.decode(rank_flipped)
+	_check("structurally valid body with stale CRC fails checksum mismatch",
+		[rank_res["ok"], rank_res["error"]], [false, "checksum mismatch"])
+	# Flip the checksum itself to another valid hex byte.
+	var old_chk := valid.substr(valid.length() - 2, 2)
+	var bad_chk := "%02X" % ((BuildShare._parse_hex(old_chk) ^ 0x01) & 0xFF)
+	var chk_res := BuildShare.decode(valid.substr(0, valid.length() - 2) + bad_chk)
+	_check("valid body with mismatched hex checksum fails checksum mismatch",
+		[chk_res["ok"], chk_res["error"]], [false, "checksum mismatch"])
+	var long_res := BuildShare.decode("A".repeat(200))
+	_check("oversized input rejected upfront",
+		[long_res["ok"], long_res["error"]], [false, "code too long"])
+
+	# Craft structurally invalid bodies WITH valid checksums so every structural guard executes.
+	var expected_errors := [
+		["RK2-1-O0-NONE", "unsupported prefix"],
+		["RK1-ZZZZ-O0-NONE", "invalid seed"],
+		["RK1-123456789-O0-NONE", "invalid seed"],
+		["RK1-1-X0-NONE", "invalid program code"],
+		["RK1-1-O6-NONE", "security level out of range"],
+		["RK1-1-O9-NONE", "security level out of range"],
+		["RK1-1-O0X-NONE", "invalid mode flag"],
+		["RK1-1-O0-", "empty build section"],
+		["RK1-1-O0-E01", "unknown vector module"],
+		["RK1-1-O0-FF1", "truncated fused token"],
+		["RK1-1-O0-FFF1", "unknown fused recipe"],
+		["RK1-1-O0-041", "module is not a vector"],
+		["RK1-1-O0-010", "invalid vector rank"],
+		["RK1-1-O0-016", "invalid vector rank"],
+		["RK1-1-O0-F006", "invalid fused rank"],
+		["RK1-1-O0-F001T041", "fused exploit cannot hold trigger"],
+		["RK1-1-O0-011T001", "module is not a trigger"],
+		["RK1-1-O0-011T046", "invalid trigger rank"],
+		["RK1-1-O0-011P041", "module is not a payload"],
+		["RK1-1-O0-011P0F6", "invalid payload rank"],
+		["RK1-1-O0-011JUNK", "trailing characters in exploit token"],
+		["RK1-1-O0-011.001.021.031.0B1.0C1", "too many exploits"],
+		["RK1-1-O0-011.011", "duplicate module id"],
+		["RK1-1-O0-001T041.011T041", "duplicate module id"],
+		["RK1-1-O0-001P0F1.011P0F1", "duplicate module id"],
+		["RK1-1-O0-F001.F001", "duplicate module id"],
 	]
-	var bad_codes: Array = ["", "   ", "NOT-A-CODE", "RK1-1-O0-NONE", valid + "-EXTRA", flipped, valid.substr(0, valid.length() - 2) + "GG"]
-	for b in bad_bodies:
-		bad_codes.append("%s-%s" % [b, BuildShare._crc8_hex(b)])
-	var all_rejected := true
-	for c in bad_codes:
+	var structural_ok := true
+	for pair in expected_errors:
+		var body: String = pair[0]
+		var want_err: String = pair[1]
+		var r := BuildShare.decode("%s-%s" % [body, BuildShare._crc8_hex(body)])
+		if r.get("ok", true) != false or r.get("error", "") != want_err:
+			print("    body %s -> got %s, want error '%s'" % [body, r, want_err])
+			structural_ok = false
+	_check("all %d structural/duplicate/boundary codes rejected with exact error" % expected_errors.size(),
+		structural_ok, true)
+
+	var malformed := ["", "   ", "NOT-A-CODE", "RK1-1-O0-NONE", valid + "-EXTRA", valid.substr(0, valid.length() - 2) + "GG"]
+	var malformed_ok := true
+	for c in malformed:
 		var r := BuildShare.decode(c)
 		if r.get("ok", true) != false or String(r.get("error", "")).is_empty():
-			print("    unexpectedly accepted: %s -> %s" % [c, r])
-			all_rejected = false
-	_check("all %d invalid/corrupted codes rejected cleanly" % bad_codes.size(), all_rejected, true)
+			malformed_ok = false
+	_check("all %d malformed envelope codes rejected" % malformed.size(), malformed_ok, true)
 	finished["rejects_invalid_and_corrupted_codes"] = true
+
+func hostile_inputs_do_not_crash() -> void:
+	var enc_nulls := BuildShare.encode({
+		"seed": null, "program": null, "sec": null, "turbo": null, "exploits": null,
+	})
+	_check("encode survives null top-level fields", BuildShare.decode(enc_nulls)["ok"], true)
+	var enc_row_nulls := BuildShare.encode({
+		"seed": {"bad": 1},
+		"program": [1, 2],
+		"exploits": [
+			"not_a_dict",
+			{"vector": &"packet", "vector_rank": null, "trigger": &"interval", "trigger_rank": {}, "payload": &"corrupt", "payload_rank": []},
+		],
+	})
+	var dec_row_nulls := BuildShare.decode(enc_row_nulls)
+	_check("encode survives hostile row field types",
+		dec_row_nulls["ok"] and dec_row_nulls["exploits"].size() == 1, true)
+	var bd_nulls := BuildShare.damage_breakdown([
+		null,
+		{"name": "a", "damage": null, "dps": {}, "rank": null, "kills": [], "flips": "bad"},
+		{"vector_name": null, "name": "packet()", "damage": 10.0},
+	])
+	_check("damage_breakdown survives null/hostile values and falls back to name",
+		bd_nulls.size() == 2 and bd_nulls[0]["vector_name"] == "packet()" and bd_nulls[0]["pct"] == 100, true)
+	var arch_nulls := BuildShare.classify_archetype({"exploits": null, "sec": null, "program": null, "turbo": null}, [null, {"flips": null, "pct": null}])
+	_check("classify_archetype survives null/hostile fields", arch_nulls, BuildShare.ARCH_CLEAN)
+	finished["hostile_inputs_do_not_crash"] = true
 
 func archetype_classification_profiles() -> void:
 	var empty_arch := BuildShare.classify_archetype({"exploits": []}, [])
@@ -260,6 +325,28 @@ func archetype_classification_profiles() -> void:
 	}
 	_check("overclock cadence build classifies as KERNEL OVERCLOCK",
 		BuildShare.classify_archetype(overclock_build, []), BuildShare.ARCH_OVERCLOCK)
+
+	var dom_build := {
+		"program": "operator", "sec": 0, "turbo": false,
+		"exploits": [_make_row(&"chain", 2, &"interval", 1, &"corrupt", 1)],
+	}
+	_check("chain+corrupt without dominant share stays CLEAN EXPLOIT",
+		BuildShare.classify_archetype(dom_build, []), BuildShare.ARCH_CLEAN)
+	_check("dominant >=65% chain share elevates build to ZERO-DAY SWARMLORD",
+		BuildShare.classify_archetype(dom_build, BuildShare.damage_breakdown([{"name": "chain()", "damage": 100.0}])),
+		BuildShare.ARCH_SWARMLORD)
+
+	var forged_fused := {
+		"program": "operator", "sec": 0, "turbo": false,
+		"exploits": [
+			_make_row(&"packet", 1, &"", 0, &"", 0, true),
+			_make_row(&"beam", 1, &"", 0, &"", 0, true),
+		],
+	}
+	var forged_rt := BuildShare.decode(BuildShare.encode(forged_fused))
+	_check("classify_archetype ignores forged fused flags and matches round-trip",
+		BuildShare.classify_archetype(forged_fused, []),
+		BuildShare.classify_archetype(forged_rt, []))
 	finished["archetype_classification_profiles"] = true
 
 func damage_breakdown_shares_and_zero_edge_case() -> void:
@@ -297,6 +384,47 @@ func damage_breakdown_shares_and_zero_edge_case() -> void:
 	_check("three-way equal split sums cleanly to 100", third_sum, 100)
 	_check("largest remainder tie-breaks deterministically",
 		[thirds[0]["pct"], thirds[1]["pct"], thirds[2]["pct"]], [34, 33, 33])
+
+	var unequal_rem := BuildShare.damage_breakdown([
+		{"name": "a", "damage": 50.4},
+		{"name": "b", "damage": 24.8},
+		{"name": "c", "damage": 24.8},
+	])
+	_check("largest-remainder sorting assigns extras to larger remainders",
+		[unequal_rem[0]["pct"], unequal_rem[1]["pct"], unequal_rem[2]["pct"]], [50, 25, 25])
+
+	var merged := BuildShare.damage_breakdown([
+		{"name": "packet()", "damage": 30.0, "kills": 2, "flips": 1, "rank": 1},
+		{"name": "packet()", "damage": 70.0, "kills": 3, "flips": 2, "rank": 3},
+	])
+	_check("duplicate vector_name entries aggregate cleanly",
+		[merged.size(), merged[0]["damage"], merged[0]["kills"], merged[0]["flips"], merged[0]["rank"], merged[0]["pct"]],
+		[1, 100.0, 5, 3, 3, 100])
+
+	var nonfinite := BuildShare.damage_breakdown([
+		{"name": "a", "damage": NAN},
+		{"name": "b", "damage": INF},
+		{"name": "c", "damage": 50.0},
+	])
+	_check("NAN and INF damages sanitize to zero while finite row gets 100%",
+		[nonfinite[0]["vector_name"], nonfinite[0]["pct"], nonfinite[1]["damage"], nonfinite[2]["damage"]],
+		["c", 100, 0.0, 0.0])
+
+	var huge := BuildShare.damage_breakdown([
+		{"name": "a", "damage": 1.0e308},
+		{"name": "b", "damage": 1.0e308},
+	])
+	_check("1e308 distinct rows rescale without overflow and sum to 100%",
+		[huge[0]["pct"], huge[1]["pct"]], [50, 50])
+
+	var huge_dup := BuildShare.damage_breakdown([
+		{"name": "a", "damage": 1.0e308},
+		{"name": "a", "damage": 1.0e308},
+		{"name": "b", "damage": 1.0e308},
+	])
+	_check("1e308 duplicate merge stays finite and sums to 100%",
+		[is_finite(huge_dup[0]["damage"]), huge_dup[0]["pct"], huge_dup[1]["pct"]],
+		[true, 67, 33])
 	finished["damage_breakdown_shares_and_zero_edge_case"] = true
 
 func end_screen_displays_archetype_share_bars_and_copy_code() -> void:
@@ -362,6 +490,23 @@ func end_screen_displays_archetype_share_bars_and_copy_code() -> void:
 	_check("copy button does not overlap Disconnect",
 		not copy_btn.get_global_rect().intersects(ui._end_button.get_global_rect()), true)
 	root.size = original_size
+
+	# Live _program (e.g. sandbox switch) and null _session must both work cleanly.
+	r._program[ls] = "virus"
+	r._session = null
+	ui._end.visible = false
+	r.emit_signal("run_ended", false, 0)
+	var null_sess_code := ""
+	for line in etext.text.split("\n"):
+		var s := line.strip_edges()
+		if s.begins_with("build code"):
+			null_sess_code = s.substr("build code".length()).strip_edges()
+			break
+	var null_sess_dec := BuildShare.decode(null_sess_code)
+	_check("end screen survives null session and encodes live _program",
+		[ui._end.visible, null_sess_dec["ok"], null_sess_dec.get("program", "")],
+		[true, true, "virus"])
+
 	r.free()
 	await process_frame
 	finished["end_screen_displays_archetype_share_bars_and_copy_code"] = true
